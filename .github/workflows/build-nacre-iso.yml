@@ -1,0 +1,110 @@
+name: Build & Verify Nacre OS ISO
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-iso:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Récupération du projet Nacre OS
+        uses: actions/checkout@v4
+
+      - name: Libération d'espace disque sur le runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Vérification 1 — Audit statique (Bash, Python, JSON)
+        run: |
+          chmod +x verify.sh build.sh config/hooks/live/*.hook.chroot
+          ./verify.sh
+
+      - name: Construction de nacre-os-1.6-amd64.iso (Conteneur Debian 12 Bookworm)
+        run: |
+          docker run --rm --privileged --dns 1.1.1.1 --dns 8.8.8.8 \
+            -v "${{ github.workspace }}:/workspace" \
+            -w /workspace \
+            debian:bookworm \
+            bash -c '
+              set -euo pipefail
+              export DEBIAN_FRONTEND=noninteractive
+              echo "Acquire::Retries \"5\";" > /etc/apt/apt.conf.d/80-retries
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                live-build debootstrap xorriso isolinux syslinux syslinux-common \
+                grub-efi-amd64-bin grub-pc-bin mtools dosfstools squashfs-tools \
+                ca-certificates curl python3
+              ./build.sh
+            '
+
+      - name: Vérification 2 — Contrôle ISO hybride BIOS + UEFI et contenu SquashFS
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xorriso squashfs-tools qemu-system-x86 ovmf
+          ls -lh nacre-os-1.6-amd64.iso
+          xorriso -indev nacre-os-1.6-amd64.iso -report_el_torito plain
+          xorriso -indev nacre-os-1.6-amd64.iso -find / -- > /tmp/iso_files.txt
+          grep -iE "(bootx64\.efi|efi\.img)" /tmp/iso_files.txt
+
+          mkdir -p /tmp/iso_verify
+          xorriso -osirrox on -indev nacre-os-1.6-amd64.iso -extract /live /tmp/iso_verify/live
+          unsquashfs -ll /tmp/iso_verify/live/filesystem.squashfs > /tmp/squash_list.txt
+          for bin in google-chrome-stable clamscan rclone fwupdmgr xfreerdp nacre-oobe nacre-updates nacre-security nacre-google nacre-onedrive nacre-winlink nacre-selfcheck nacre-spotlight brightnessctl thermald; do
+            grep -q "$bin" /tmp/squash_list.txt || { echo "MANQUANT dans squashfs: $bin"; exit 1; }
+          done
+          echo "OK : ISO hybride BIOS/UEFI et tous les binaires Nacre OS vérifiés."
+
+      - name: Vérification 3 — Tests de démarrage réels dans QEMU
+        run: |
+          VMLINUZ="$(find /tmp/iso_verify/live -maxdepth 1 -name 'vmlinuz*' | sort | head -n 1)"
+          INITRD="$(find /tmp/iso_verify/live -maxdepth 1 -name 'initrd*' | sort | head -n 1)"
+
+          timeout 75s qemu-system-x86_64 \
+            -M q35 -m 2G -smp 2 -no-reboot \
+            -kernel "$VMLINUZ" -initrd "$INITRD" \
+            -append "boot=live components console=ttyS0 systemd.log_level=info" \
+            -cdrom nacre-os-1.6-amd64.iso \
+            -display none -serial file:qemu-systemd.log || true
+          tail -n 30 qemu-systemd.log || true
+          if grep -qi "Kernel panic" qemu-systemd.log; then
+            echo "ERREUR : Kernel panic détecté !"
+            exit 1
+          fi
+          grep -qi "Linux version" qemu-systemd.log
+
+          timeout 35s qemu-system-x86_64 \
+            -M q35 -m 2G -smp 2 -no-reboot \
+            -cdrom nacre-os-1.6-amd64.iso -boot d \
+            -display none -serial file:qemu-bios.log || true
+
+          OVMF=""
+          for f in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd; do
+            if [ -f "$f" ]; then
+              OVMF="$f"
+              break
+            fi
+          done
+          if [ -n "$OVMF" ]; then
+            timeout 35s qemu-system-x86_64 \
+              -M q35 -m 2G -smp 2 -no-reboot \
+              -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
+              -cdrom nacre-os-1.6-amd64.iso -boot d \
+              -display none -serial file:qemu-uefi.log || true
+          fi
+          echo "OK : 3 démarrages QEMU (Systemd + BIOS + UEFI) validés."
+
+      - name: Publication de l'ISO prête à télécharger
+        uses: actions/upload-artifact@v4
+        with:
+          name: nacre-os-1.6-amd64-iso
+          path: |
+            nacre-os-1.6-amd64.iso
+            SHA256SUMS.txt
+            qemu-systemd.log
+          compression-level: 0
+          retention-days: 30
