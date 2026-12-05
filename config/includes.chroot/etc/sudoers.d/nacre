@@ -1,0 +1,3 @@
+# Permissions strictement limitées aux utilitaires système Nacre OS
+%sudo ALL=(root) NOPASSWD: /usr/local/sbin/nacre-powerctl, /usr/local/sbin/nacre-shield-ctl, /usr/local/sbin/nacre-oobe-apply, /usr/local/sbin/nacre-updatectl, /usr/local/sbin/nacre-winlink-ctl
+nacre ALL=(root) NOPASSWD: /usr/local/sbin/nacre-powerctl, /usr/local/sbin/nacre-shield-ctl, /usr/local/sbin/nacre-oobe-apply, /usr/local/sbin/nacre-updatectl, /usr/local/sbin/nacre-winlink-ctl

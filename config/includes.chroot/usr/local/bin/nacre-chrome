@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+
+# Cache Chrome en RAM (tmpfs /tmp) pour exploiter les 16 Go DDR3 et préserver le disque
+CACHE_DIR="/tmp/nacre-chrome-cache-${USER}"
+mkdir -p "$CACHE_DIR"
+
+exec google-chrome-stable \
+    --disk-cache-dir="$CACHE_DIR" \
+    --disk-cache-size=536870912 \
+    --no-first-run \
+    --no-default-browser-check \
+    "$@"

@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""
+Nacre Spotlight — Recherche instantanée & Lanceur minimaliste (Alt+Espace / Super+Espace)
+- Lance instantanément les applications bureautiques et outils Nacre
+- Recherche dans vos documents locaux (~/Documents, ~/Transferts-Windows)
+- Calculatrice rapide intégrée (=125*4, =(45+15)/3)
+- Commandes système rapides (Mode sombre/clair, Verrouiller, Capture, Éteindre)
+- Zéro consommation au repos : ne tourne que lorsqu'on l'invoque.
+"""
+import ast
+import json
+import operator
+import os
+import subprocess
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk
+
+CONF_DIR = os.path.expanduser("~/.config/nacre")
+SETTINGS_PATH = os.path.join(CONF_DIR, "settings.json")
+CSS_PATH = os.path.join(CONF_DIR, "theme.css")
+
+SAFE_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+    ast.USub: operator.neg,
+    ast.UAdd: operator.pos,
+    ast.Mod: operator.mod,
+}
+
+
+def safe_calc(expr):
+    """Évalue proprement une expression arithmétique sans eval()."""
+    expr = expr.strip().lstrip("=").replace(",", ".").replace("×", "*").replace("÷", "/")
+    if not expr or len(expr) > 64:
+        return None
+    try:
+        node = ast.parse(expr, mode="eval").body
+
+        def _eval(n):
+            if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
+                return n.value
+            if isinstance(n, ast.UnaryOp) and type(n.op) in SAFE_OPS:
+                return SAFE_OPS[type(n.op)](_eval(n.operand))
+            if isinstance(n, ast.BinOp) and type(n.op) in SAFE_OPS:
+                left = _eval(n.left)
+                right = _eval(n.right)
+                if isinstance(n.op, ast.Pow) and abs(right) > 100:
+                    raise ValueError("Exposant trop grand")
+                return SAFE_OPS[type(n.op)](left, right)
+            raise ValueError("Opération non supportée")
+
+        res = _eval(node)
+        if isinstance(res, float) and res.is_integer():
+            return str(int(res))
+        return f"{res:.6g}" if isinstance(res, float) else str(res)
+    except Exception:
+        return None
+
+
+QUICK_CATALOG = [
+    ("Google Chrome", "Navigateur Web (cache en RAM 16 Go)", ["nacre-chrome"], "chrome web internet navigateur"),
+    ("LibreOffice Writer", "Traitement de texte bureautique", ["libreoffice", "--writer"], "texte document docx word ecrire"),
+    ("LibreOffice Calc", "Tableur (formules, .xlsx, .csv)", ["libreoffice", "--calc"], "tableur excel calcul tableau"),
+    ("Fichiers (Thunar)", "Explorateur de fichiers et clés USB", ["thunar"], "fichiers dossier explorateur usb"),
+    ("Notes Nacre", "Bloc-notes instantané", ["nacre-notes"], "notes memo bloc-notes"),
+    ("Nacre Shield — Antivirus & Wi-Fi Public", "Analyse antivirus, quarantaine, Wi-Fi public & VPN", ["nacre-security"], "antivirus securite virus wifi public vpn pare-feu"),
+    ("Mises à jour (Système, Pilotes, BIOS & .zip)", "Fiche unique de mises à jour", ["nacre-updates"], "mise a jour update bios pilotes zip"),
+    ("Réglages & Énergie", "Luminosité, Wi-Fi, Mode sombre, Profil CPU 6570b", ["nacre-settings"], "reglages parametres energie batterie luminosite theme"),
+    ("Comptes Google & Transfert", "Gérer vos comptes Google et Google Drive", ["nacre-google"], "google gmail drive compte"),
+    ("Microsoft OneDrive", "Synchroniser et ouvrir ~/OneDrive", ["nacre-onedrive"], "onedrive microsoft cloud"),
+    ("Liaison PC Windows (HP Pavilion)", "Transfert sans logiciel, SMB et Bureau à distance", ["nacre-winlink"], "windows pavilion transfert partage rdp"),
+    ("Capture d'écran (zone)", "Sélectionner une zone de l'écran", ["xfce4-screenshooter", "-r"], "capture screenshot photo ecran"),
+    ("Passer en Mode Sombre", "Économise la lumière de l'écran", ["nacre-theme-apply", "dark"], "sombre dark nuit theme"),
+    ("Passer en Mode Clair", "Apparence claire Nacre (#F5F5F7)", ["nacre-theme-apply", "light"], "clair light jour theme"),
+    ("Verrouiller l'écran", "Verrouille immédiatement la session", ["xflock4"], "verrouiller lock veille"),
+    ("Redémarrer l'ordinateur", "Redémarre proprement Nacre OS", ["systemctl", "reboot"], "redemarrer reboot"),
+    ("Éteindre l'ordinateur", "Arrête proprement Nacre OS", ["systemctl", "poweroff"], "eteindre arreter shutdown"),
+]
+
+
+def search_local_docs(query, limit=5):
+    q = query.lower()
+    if len(q) < 2:
+        return []
+    hits = []
+    for base in (os.path.expanduser("~/Documents"), os.path.expanduser("~/Transferts-Windows")):
+        if not os.path.isdir(base):
+            continue
+        for root, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for fn in files:
+                if q in fn.lower():
+                    full = os.path.join(root, fn)
+                    rel = os.path.relpath(full, os.path.expanduser("~"))
+                    hits.append((f"Document : {fn}", rel, ["xdg-open", full]))
+                    if len(hits) >= limit:
+                        return hits
+    return hits
+
+
+class NacreSpotlight(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Recherche Nacre")
+        self.set_default_size(640, 400)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_decorated(False)
+        self.set_keep_above(True)
+        self.set_skip_taskbar_hint(True)
+        self._load_css()
+
+        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        frame.get_style_context().add_class("nacre-card")
+        frame.set_margin_top(6)
+        frame.set_margin_bottom(6)
+        frame.set_margin_start(6)
+        frame.set_margin_end(6)
+        self.add(frame)
+
+        self.entry = Gtk.SearchEntry()
+        self.entry.set_placeholder_text("Rechercher une app, un document, ou calculer (=125*4)... (Échap pour fermer)")
+        self.entry.connect("search-changed", self._on_query_changed)
+        self.entry.connect("activate", self._on_activate)
+        frame.pack_start(self.entry, False, False, 0)
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_min_content_height(310)
+        self.listbox = Gtk.ListBox()
+        self.listbox.connect("row-activated", self._on_row_activated)
+        sc.add(self.listbox)
+        frame.pack_start(sc, True, True, 0)
+
+        self.connect("key-press-event", self._on_key)
+        self.connect("focus-out-event", lambda _w, _e: Gtk.main_quit())
+        self.connect("destroy", Gtk.main_quit)
+
+        self._populate("")
+
+    def _load_css(self):
+        if os.path.exists(CSS_PATH):
+            p = Gtk.CssProvider()
+            p.load_from_path(CSS_PATH)
+            Gtk.StyleContext.add_provider_for_screen(
+                Gdk.Screen.get_default(), p, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+        if os.path.exists(SETTINGS_PATH):
+            try:
+                with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                    if json.load(f).get("theme") == "dark":
+                        self.get_style_context().add_class("dark-mode")
+            except Exception:
+                pass
+
+    def _on_key(self, _w, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            Gtk.main_quit()
+            return True
+        if ev.keyval == Gdk.KEY_Down:
+            row = self.listbox.get_selected_row()
+            nxt = self.listbox.get_row_at_index((row.get_index() + 1) if row else 0)
+            if nxt:
+                self.listbox.select_row(nxt)
+            return True
+        if ev.keyval == Gdk.KEY_Up:
+            row = self.listbox.get_selected_row()
+            if row and row.get_index() > 0:
+                prev = self.listbox.get_row_at_index(row.get_index() - 1)
+                if prev:
+                    self.listbox.select_row(prev)
+            return True
+        return False
+
+    def _add_item(self, title, subtitle, cmd, copy_text=None):
+        row = Gtk.ListBoxRow()
+        row.cmd = cmd
+        row.copy_text = copy_text
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        vbox.set_margin_top(6)
+        vbox.set_margin_bottom(6)
+        vbox.set_margin_start(10)
+        vbox.set_margin_end(10)
+        l1 = Gtk.Label(label=title, xalign=0)
+        l1.get_style_context().add_class("nacre-section")
+        l2 = Gtk.Label(label=subtitle, xalign=0)
+        l2.get_style_context().add_class("nacre-subtitle")
+        vbox.pack_start(l1, False, False, 0)
+        vbox.pack_start(l2, False, False, 0)
+        row.add(vbox)
+        self.listbox.add(row)
+
+    def _populate(self, query):
+        for c in self.listbox.get_children():
+            self.listbox.remove(c)
+        q = query.strip()
+
+        # Calculatrice rapide si commence par "=" ou ressemble à une opération
+        if q.startswith("=") or (any(op in q for op in "+-*/") and any(ch.isdigit() for ch in q)):
+            val = safe_calc(q)
+            if val is not None:
+                self._add_item(f"Résultat : {val}", "Entrée pour copier le résultat dans le presse-papiers", None, copy_text=val)
+
+        ql = q.lower()
+        for name, desc, cmd, kw in QUICK_CATALOG:
+            if not ql or ql in name.lower() or ql in desc.lower() or ql in kw:
+                self._add_item(name, desc, cmd)
+
+        if ql:
+            for name, rel, cmd in search_local_docs(ql):
+                self._add_item(name, rel, cmd)
+
+        self.listbox.show_all()
+        first = self.listbox.get_row_at_index(0)
+        if first:
+            self.listbox.select_row(first)
+
+    def _on_query_changed(self, entry):
+        self._populate(entry.get_text())
+
+    def _launch_row(self, row):
+        if not row:
+            return
+        if getattr(row, "copy_text", None):
+            cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            cb.set_text(row.copy_text, -1)
+            cb.store()
+        elif getattr(row, "cmd", None):
+            subprocess.Popen(row.cmd)
+        Gtk.main_quit()
+
+    def _on_activate(self, _entry):
+        self._launch_row(self.listbox.get_selected_row())
+
+    def _on_row_activated(self, _lb, row):
+        self._launch_row(row)
+
+
+if __name__ == "__main__":
+    win = NacreSpotlight()
+    win.show_all()
+    win.entry.grab_focus()
+    Gtk.main()

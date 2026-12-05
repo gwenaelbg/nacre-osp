@@ -1,0 +1,45 @@
+#!/bin/bash
+set -euo pipefail
+
+# Déclenché uniquement par événement NetworkManager (0 % CPU au repos)
+IFACE="${1:-}"
+EVENT="${2:-}"
+
+[ "$EVENT" = "up" ] || exit 0
+[ -n "$IFACE" ] || exit 0
+
+DEV_TYPE="$(nmcli -t -f GENERAL.TYPE device show "$IFACE" 2>/dev/null | head -n 1 | cut -d: -f2 || true)"
+[ "$DEV_TYPE" = "wifi" ] || exit 0
+
+CONF_FILE="/etc/nacre-shield.conf"
+if [ -f "$CONF_FILE" ] && grep -q '^PUBLIC_WIFI_AUTO=off' "$CONF_FILE"; then
+    exit 0
+fi
+
+CONN_UUID="$(nmcli -t -f GENERAL.CON-UUID device show "$IFACE" 2>/dev/null | head -n 1 | cut -d: -f2 || true)"
+[ -n "$CONN_UUID" ] || exit 0
+
+KEY_MGMT="$(nmcli -t -f 802-11-wireless-security.key-mgmt connection show "$CONN_UUID" 2>/dev/null | head -n 1 | cut -d: -f2 || true)"
+SSID="$(nmcli -t -f 802-11-wireless.ssid connection show "$CONN_UUID" 2>/dev/null | head -n 1 | cut -d: -f2 || true)"
+
+notify_active_user() {
+    local title="$1"
+    local body="$2"
+    local uid user
+    for bus in /run/user/*/bus; do
+        [ -S "$bus" ] || continue
+        uid="$(basename "$(dirname "$bus")")"
+        [ "$uid" -ge 1000 ] 2>/dev/null || continue
+        user="$(id -nu "$uid" 2>/dev/null || true)"
+        [ -n "$user" ] || continue
+        sudo -u "$user" DISPLAY=:0 DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" \
+            notify-send -u normal -i nacre-security "$title" "$body" 2>/dev/null || true
+    done
+}
+
+if [ -z "$KEY_MGMT" ] || [ "$KEY_MGMT" = "--" ]; then
+    /usr/local/sbin/nacre-shield-ctl enable-public-wifi >/dev/null 2>&1 || true
+    notify_active_user \
+        "Nacre Shield — Wi-Fi public détecté" \
+        "Protection activée sur « ${SSID:-Wi-Fi ouvert} » : DNS chiffré (DoT), mode furtif et isolation réseau."
+fi

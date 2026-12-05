@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""
+Nacre OS — Fiche unique de Mises à jour (Système, Pilotes, BIOS)
+Réunit sur une seule page claire et épurée :
+  1. Mises à jour Système & Sécurité (OS, Google Chrome, signatures Antivirus)
+  2. Mises à jour Pilotes & Matériel (Noyau, Microcode Intel, Wi-Fi, GPU, SATA)
+  3. Mises à jour BIOS & Microprogramme (DMI + fwupd/LVFS + accès officiel HP)
+"""
+import json
+import os
+import subprocess
+import threading
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+CONF_DIR = os.path.expanduser("~/.config/nacre")
+SETTINGS_PATH = os.path.join(CONF_DIR, "settings.json")
+CSS_PATH = os.path.join(CONF_DIR, "theme.css")
+HP_BIOS_URL = "https://support.hp.com/fr-fr/drivers/hp-probook-6570b-notebook-pc/5212927"
+
+
+def run_cmd(cmd, timeout=600):
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return res.returncode, res.stdout.strip(), res.stderr.strip()
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+class NacreUpdatesSheet(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Fiche Mises à jour — Système, Pilotes & BIOS")
+        self.set_default_size(900, 680)
+        self.set_position(Gtk.WindowPosition.CENTER)
+
+        self.busy = False
+        self._pulse_id = None
+        self._load_css()
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        outer.get_style_context().add_class("nacre-bg")
+        outer.set_margin_top(18)
+        outer.set_margin_bottom(18)
+        outer.set_margin_start(22)
+        outer.set_margin_end(22)
+        self.add(outer)
+
+        # ---- En-tête unifié avec actions globales ----
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        title = Gtk.Label(label="Centre de Mises à jour — Fiche Unique", xalign=0)
+        title.get_style_context().add_class("nacre-title")
+        self.lbl_global = Gtk.Label(
+            label="Système, Pilotes matériels et BIOS réunis sur une seule fiche (0 % CPU au repos).",
+            xalign=0,
+        )
+        self.lbl_global.get_style_context().add_class("nacre-subtitle")
+        tbox.pack_start(title, False, False, 0)
+        tbox.pack_start(self.lbl_global, False, False, 0)
+        hdr.pack_start(tbox, True, True, 0)
+
+        self.btn_check = Gtk.Button(label="Tout vérifier")
+        self.btn_check.get_style_context().add_class("nacre-secondary")
+        self.btn_check.connect("clicked", lambda _b: self._check_all())
+
+        self.btn_upgrade_all = Gtk.Button(label="Tout mettre à jour")
+        self.btn_upgrade_all.get_style_context().add_class("nacre-primary")
+        self.btn_upgrade_all.connect("clicked", lambda _b: self._run_upgrade("upgrade-all", "Mise à jour complète"))
+
+        hdr.pack_end(self.btn_upgrade_all, False, False, 0)
+        hdr.pack_end(self.btn_check, False, False, 0)
+        outer.pack_start(hdr, False, False, 0)
+
+        self.progress = Gtk.ProgressBar()
+        self.progress.set_fraction(0.0)
+        outer.pack_start(self.progress, False, False, 0)
+
+        # ---- Conteneur unique déroulant réunissant les 3 blocs sur LA MÊME FICHE ----
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sheet = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        sheet.set_margin_end(4)
+
+        # === BLOC 0 : MISES À JOUR NACRE OS (FICHIERS .ZIP FOURNIS) ===
+        c_nacre = self._make_card()
+        r_nacre = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.lbl_nacre_title = Gtk.Label(label="0. Mises à jour Nacre OS (Paquets .zip)", xalign=0)
+        self.lbl_nacre_title.get_style_context().add_class("nacre-section")
+
+        self.btn_nacre_zip = Gtk.Button(label="Installer un fichier .zip Nacre...")
+        self.btn_nacre_zip.get_style_context().add_class("nacre-primary")
+        self.btn_nacre_zip.connect("clicked", self._on_pick_nacre_zip)
+
+        self.btn_nacre_rb = Gtk.Button(label="Restaurer version précédente")
+        self.btn_nacre_rb.get_style_context().add_class("nacre-secondary")
+        self.btn_nacre_rb.connect("clicked", lambda _b: self._run_upgrade("rollback-nacre", "Restauration Nacre OS"))
+        self.btn_nacre_rb.set_sensitive(False)
+
+        r_nacre.pack_start(self.lbl_nacre_title, True, True, 0)
+        r_nacre.pack_end(self.btn_nacre_rb, False, False, 0)
+        r_nacre.pack_end(self.btn_nacre_zip, False, False, 0)
+        c_nacre.pack_start(r_nacre, False, False, 0)
+
+        self.lbl_nacre_body = Gtk.Label(
+            label="Installez directement une nouvelle version Nacre OS (.zip) sans recréer de clé USB. "
+                  "Vérification automatique avant copie + sauvegarde de secours incluse.",
+            xalign=0,
+        )
+        self.lbl_nacre_body.get_style_context().add_class("nacre-subtitle")
+        self.lbl_nacre_body.set_line_wrap(True)
+        c_nacre.pack_start(self.lbl_nacre_body, False, False, 0)
+        sheet.pack_start(c_nacre, False, False, 0)
+
+        # === BLOC 1 : MISES À JOUR SYSTÈME & SÉCURITÉ ===
+        c_sys = self._make_card()
+        r_sys = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.lbl_sys_title = Gtk.Label(label="1. Mises à jour Système, Chrome & Antivirus", xalign=0)
+        self.lbl_sys_title.get_style_context().add_class("nacre-section")
+        self.btn_sys = Gtk.Button(label="Mettre à jour le système")
+        self.btn_sys.get_style_context().add_class("nacre-secondary")
+        self.btn_sys.connect("clicked", lambda _b: self._run_upgrade("upgrade-system", "Mises à jour système"))
+        r_sys.pack_start(self.lbl_sys_title, True, True, 0)
+        r_sys.pack_end(self.btn_sys, False, False, 0)
+        c_sys.pack_start(r_sys, False, False, 0)
+
+        self.lbl_sys_body = Gtk.Label(
+            label="Cliquez sur « Tout vérifier » pour contrôler les correctifs système, Google Chrome et la base antivirale ClamAV.",
+            xalign=0,
+        )
+        self.lbl_sys_body.get_style_context().add_class("nacre-subtitle")
+        self.lbl_sys_body.set_line_wrap(True)
+        c_sys.pack_start(self.lbl_sys_body, False, False, 0)
+        sheet.pack_start(c_sys, False, False, 0)
+
+        # === BLOC 2 : MISES À JOUR PILOTES & MATÉRIEL ===
+        c_drv = self._make_card()
+        r_drv = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.lbl_drv_title = Gtk.Label(label="2. Mises à jour Pilotes, Noyau & Microcode Intel", xalign=0)
+        self.lbl_drv_title.get_style_context().add_class("nacre-section")
+        self.btn_drv = Gtk.Button(label="Mettre à jour les pilotes")
+        self.btn_drv.get_style_context().add_class("nacre-secondary")
+        self.btn_drv.connect("clicked", lambda _b: self._run_upgrade("upgrade-drivers", "Mises à jour pilotes"))
+        r_drv.pack_start(self.lbl_drv_title, True, True, 0)
+        r_drv.pack_end(self.btn_drv, False, False, 0)
+        c_drv.pack_start(r_drv, False, False, 0)
+
+        self.lbl_drv_hw = Gtk.Label(label="Lecture des pilotes matériels actifs...", xalign=0)
+        self.lbl_drv_hw.set_line_wrap(True)
+        c_drv.pack_start(self.lbl_drv_hw, False, False, 0)
+
+        self.lbl_drv_body = Gtk.Label(
+            label="En attente de vérification (noyau Linux, intel-microcode, Wi-Fi, Ethernet, affichage Intel HD).",
+            xalign=0,
+        )
+        self.lbl_drv_body.get_style_context().add_class("nacre-subtitle")
+        self.lbl_drv_body.set_line_wrap(True)
+        c_drv.pack_start(self.lbl_drv_body, False, False, 0)
+        sheet.pack_start(c_drv, False, False, 0)
+
+        # === BLOC 3 : MISES À JOUR BIOS & MICROPROGRAMME ===
+        c_bios = self._make_card()
+        r_bios = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.lbl_bios_title = Gtk.Label(label="3. Mises à jour BIOS / UEFI & Microprogramme", xalign=0)
+        self.lbl_bios_title.get_style_context().add_class("nacre-section")
+
+        self.btn_hp_bios = Gtk.Button(label="BIOS officiel HP (Chrome)")
+        self.btn_hp_bios.get_style_context().add_class("nacre-secondary")
+        self.btn_hp_bios.connect("clicked", lambda _b: subprocess.Popen(["/usr/local/bin/nacre-chrome", HP_BIOS_URL]))
+
+        self.btn_bios = Gtk.Button(label="Mettre à jour le BIOS (fwupd)")
+        self.btn_bios.get_style_context().add_class("nacre-secondary")
+        self.btn_bios.connect("clicked", lambda _b: self._run_upgrade("upgrade-bios", "Mise à jour BIOS/Firmware"))
+
+        r_bios.pack_start(self.lbl_bios_title, True, True, 0)
+        r_bios.pack_end(self.btn_bios, False, False, 0)
+        r_bios.pack_end(self.btn_hp_bios, False, False, 0)
+        c_bios.pack_start(r_bios, False, False, 0)
+
+        self.lbl_bios_hw = Gtk.Label(label="Lecture de la version BIOS/UEFI...", xalign=0)
+        self.lbl_bios_hw.set_line_wrap(True)
+        c_bios.pack_start(self.lbl_bios_hw, False, False, 0)
+
+        self.lbl_bios_body = Gtk.Label(
+            label="Vérification automatique LVFS via fwupd. Sécurité intégrée : chargeur secteur (ou batterie >= 40 %) exigé avant flash.",
+            xalign=0,
+        )
+        self.lbl_bios_body.get_style_context().add_class("nacre-subtitle")
+        self.lbl_bios_body.set_line_wrap(True)
+        c_bios.pack_start(self.lbl_bios_body, False, False, 0)
+        sheet.pack_start(c_bios, False, False, 0)
+
+        # === JOURNAL D'OPÉRATIONS REPLIABLE ===
+        exp = Gtk.Expander(label="Journal détaillé des opérations")
+        sc_log = Gtk.ScrolledWindow()
+        sc_log.set_min_content_height(130)
+        self.log_tv = Gtk.TextView()
+        self.log_tv.set_editable(False)
+        self.log_tv.set_monospace(True)
+        self.log_buf = self.log_tv.get_buffer()
+        sc_log.add(self.log_tv)
+        exp.add(sc_log)
+        sheet.pack_start(exp, False, False, 0)
+
+        scroll.add(sheet)
+        outer.pack_start(scroll, True, True, 0)
+
+        self._load_hw_snapshot()
+        self.connect("destroy", Gtk.main_quit)
+
+    def _load_css(self):
+        if os.path.exists(CSS_PATH):
+            p = Gtk.CssProvider()
+            p.load_from_path(CSS_PATH)
+            Gtk.StyleContext.add_provider_for_screen(
+                Gdk.Screen.get_default(), p, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+        if os.path.exists(SETTINGS_PATH):
+            try:
+                with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                    if json.load(f).get("theme") == "dark":
+                        self.get_style_context().add_class("dark-mode")
+            except Exception:
+                pass
+
+    def _make_card(self):
+        b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        b.get_style_context().add_class("nacre-card")
+        return b
+
+    def _pulse_bar(self):
+        if self.busy:
+            self.progress.pulse()
+            return True
+        self._pulse_id = None
+        return False
+
+    def _set_busy(self, busy, msg=None):
+        self.busy = busy
+        for btn in (self.btn_check, self.btn_upgrade_all, self.btn_sys, self.btn_drv, self.btn_bios, self.btn_nacre_zip):
+            btn.set_sensitive(not busy)
+        if msg:
+            self.lbl_global.set_text(msg)
+        if busy:
+            if not self._pulse_id:
+                self._pulse_id = GLib.timeout_add(250, self._pulse_bar)
+        else:
+            if self._pulse_id:
+                GLib.source_remove(self._pulse_id)
+                self._pulse_id = None
+            self.progress.set_fraction(1.0)
+
+    def _append_log(self, text):
+        if not text:
+            return
+        end = self.log_buf.get_end_iter()
+        self.log_buf.insert(end, text.rstrip() + "\n")
+
+    def _render_hw(self, hw):
+        if not hw:
+            return
+        nver = hw.get('nacre_version', '1.6')
+        b_cnt = int(hw.get('backup_count', 0))
+        self.lbl_nacre_title.set_text(f'0. Mises à jour Nacre OS — Version installée : v{nver}')
+        self.btn_nacre_rb.set_sensitive((not self.busy) and b_cnt > 0)
+        drv_lines = [f"• Noyau Linux actif : {hw.get('kernel', '?')}"]
+        for item in hw.get("drivers", [])[:6]:
+            drv_lines.append(f"• {item['device']}  →  pilote : {item['driver']}")
+        self.lbl_drv_hw.set_text("\n".join(drv_lines))
+
+        pwr = hw.get("power", {})
+        pwr_txt = "Secteur branché (OK)" if pwr.get("ac_online") else (
+            f"Batterie {pwr['battery_pct']}%" if pwr.get("battery_pct") is not None else "Alimentation fixe (OK)"
+        )
+        bios_txt = (
+            f"• Appareil : {hw.get('vendor', '?')} {hw.get('product', '?')}\n"
+            f"• BIOS actuel : {hw.get('bios_vendor', '?')} — version {hw.get('bios_version', '?')} ({hw.get('bios_date', '?')})\n"
+            f"• Sécurité alimentation : {pwr_txt}"
+        )
+        self.lbl_bios_hw.set_text(bios_txt)
+        if hw.get("reboot_required"):
+            self.lbl_global.set_text("Un redémarrage est recommandé pour finaliser une mise à jour noyau/BIOS.")
+
+    def _load_hw_snapshot(self):
+        def worker():
+            rc, out, _ = run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-updatectl", "hw-info"], timeout=20)
+            if rc == 0 and out:
+                try:
+                    hw = json.loads(out)
+                    GLib.idle_add(self._render_hw, hw)
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _check_all(self):
+        if self.busy:
+            return
+        self._set_busy(True, "Vérification en cours (Système, Pilotes et BIOS)...")
+        self._append_log("=== Vérification globale (apt + fwupd) ===")
+
+        def worker():
+            rc, out, err = run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-updatectl", "check-all"], timeout=150)
+            if rc != 0 or not out:
+                GLib.idle_add(self._append_log, err or "Erreur de vérification (vérifiez votre connexion Internet).")
+                GLib.idle_add(self._set_busy, False, "Impossible de vérifier les mises à jour (hors ligne ?).")
+                return
+            try:
+                data = json.loads(out)
+            except Exception as exc:
+                GLib.idle_add(self._append_log, f"Réponse invalide : {exc}")
+                GLib.idle_add(self._set_busy, False, "Erreur d'analyse de la réponse.")
+                return
+
+            GLib.idle_add(self._apply_check_results, data)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_check_results(self, data):
+        self._render_hw(data.get("hw", {}))
+
+        sys_u = data.get("system_updates", [])
+        drv_u = data.get("driver_updates", [])
+        bios_u = data.get("bios_updates", [])
+
+        if sys_u:
+            preview = ", ".join(p["name"] for p in sys_u[:12])
+            if len(sys_u) > 12:
+                preview += f" (+{len(sys_u) - 12} autres)"
+            self.lbl_sys_title.set_text(f"1. Mises à jour Système, Chrome & Antivirus — {len(sys_u)} disponible(s)")
+            self.lbl_sys_body.set_text(f"Paquets prêts : {preview}")
+        else:
+            self.lbl_sys_title.set_text("1. Mises à jour Système, Chrome & Antivirus — À jour")
+            self.lbl_sys_body.set_text("Aucun paquet système en attente. La base ClamAV peut être rafraîchie à tout moment.")
+
+        if drv_u:
+            preview = ", ".join(f"{p['name']} ({p['new_version']})" for p in drv_u[:8])
+            self.lbl_drv_title.set_text(f"2. Mises à jour Pilotes, Noyau & Microcode — {len(drv_u)} disponible(s)")
+            self.lbl_drv_body.set_text(f"Pilotes/firmwares à mettre à jour : {preview}")
+        else:
+            self.lbl_drv_title.set_text("2. Mises à jour Pilotes, Noyau & Microcode — À jour")
+            self.lbl_drv_body.set_text("Tous les pilotes matériels, microcodes Intel et firmwares réseau sont à jour.")
+
+        if bios_u:
+            lines = [f"• {b['device']} : {b['current']} → {b['new_version']} ({b['summary']})" for b in bios_u]
+            self.lbl_bios_title.set_text(f"3. Mises à jour BIOS / UEFI & Microprogramme — {len(bios_u)} disponible(s)")
+            self.lbl_bios_body.set_text("\n".join(lines))
+        else:
+            self.lbl_bios_title.set_text("3. Mises à jour BIOS / UEFI & Microprogramme — Aucune via LVFS")
+            note = data.get("bios_note") or "Aucune mise à jour LVFS disponible."
+            self.lbl_bios_body.set_text(
+                f"{note}\nNote HP ProBook 6570b : le BIOS 68ICE étant antérieur à LVFS, utilisez le bouton « BIOS officiel HP » pour vérifier la dernière version officielle HP."
+            )
+
+        total = len(sys_u) + len(drv_u) + len(bios_u)
+        msg = (
+            f"Vérification terminée : {total} mise(s) à jour disponible(s) au total."
+            if total > 0
+            else "Vérification terminée : votre système Nacre OS est entièrement à jour."
+        )
+        if not data.get("apt_ok"):
+            msg = "Avertissement : impossible de joindre les dépôts (vérifiez la connexion Internet)."
+            self._append_log(data.get("apt_error", ""))
+        self._append_log(msg)
+        self._set_busy(False, msg)
+
+    def _on_pick_nacre_zip(self, _btn):
+        if self.busy:
+            return
+        dlg = Gtk.FileChooserDialog(
+            title="Choisir un fichier de mise à jour Nacre OS (.zip)",
+            parent=self,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, "Installer", Gtk.ResponseType.OK)
+        flt = Gtk.FileFilter()
+        flt.set_name("Paquet de mise à jour Nacre OS (*.zip)")
+        flt.add_pattern("*.zip")
+        dlg.add_filter(flt)
+        if dlg.run() == Gtk.ResponseType.OK:
+            path = dlg.get_filename()
+            dlg.destroy()
+            if path:
+                self._run_upgrade_cmd(
+                    ["sudo", "-n", "/usr/local/sbin/nacre-updatectl", "apply-nacre-zip", path],
+                    f"Mise à jour Nacre OS ({os.path.basename(path)})",
+                )
+        else:
+            dlg.destroy()
+
+    def _run_upgrade(self, action, label):
+        self._run_upgrade_cmd(["sudo", "-n", "/usr/local/sbin/nacre-updatectl", action], label)
+
+    def _run_upgrade_cmd(self, cmd, label):
+        if self.busy:
+            return
+        self._set_busy(True, f"{label} en cours... Ne coupez pas l'alimentation.")
+        self._append_log(f"=== {label} ===")
+
+        def worker():
+            rc, out, err = run_cmd(cmd, timeout=900)
+            if out:
+                GLib.idle_add(self._append_log, out)
+            if err:
+                GLib.idle_add(self._append_log, err)
+            if rc == 0:
+                GLib.idle_add(self._set_busy, False, f"{label} terminée avec succès.")
+                GLib.idle_add(self._load_hw_snapshot)
+            else:
+                GLib.idle_add(self._set_busy, False, f"{label} interrompue (voir le journal détaillé).")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+
+if __name__ == "__main__":
+    app = NacreUpdatesSheet()
+    app.show_all()
+    Gtk.main()

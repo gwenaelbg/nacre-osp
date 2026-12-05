@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Nacre Notes — Bloc-notes rapide minimaliste à sauvegarde instantanée."""
+import json
+import os
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+NOTES_DIR = os.path.expanduser("~/Documents/Nacre-Notes")
+CONF_DIR = os.path.expanduser("~/.config/nacre")
+CSS_PATH = os.path.join(CONF_DIR, "theme.css")
+SETTINGS_PATH = os.path.join(CONF_DIR, "settings.json")
+
+
+class NacreNotesApp(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Notes — Nacre OS")
+        self.set_default_size(760, 520)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        os.makedirs(NOTES_DIR, exist_ok=True)
+
+        self.current_file = None
+        self.save_timer = None
+        self._load_css()
+
+        root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        root.get_style_context().add_class("nacre-bg")
+        self.add(root)
+
+        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        sidebar.set_size_request(210, -1)
+        sidebar.set_margin_top(12)
+        sidebar.set_margin_bottom(12)
+        sidebar.set_margin_start(12)
+        sidebar.set_margin_end(8)
+
+        btn_new = Gtk.Button(label="+ Nouvelle note")
+        btn_new.get_style_context().add_class("nacre-primary")
+        btn_new.connect("clicked", self._new_note)
+        sidebar.pack_start(btn_new, False, False, 0)
+
+        sc_list = Gtk.ScrolledWindow()
+        self.listbox = Gtk.ListBox()
+        self.listbox.connect("row-selected", self._on_select)
+        sc_list.add(self.listbox)
+        sidebar.pack_start(sc_list, True, True, 0)
+
+        btn_del = Gtk.Button(label="Supprimer")
+        btn_del.get_style_context().add_class("nacre-secondary")
+        btn_del.connect("clicked", self._delete_note)
+        sidebar.pack_end(btn_del, False, False, 0)
+        root.pack_start(sidebar, False, False, 0)
+
+        editor_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        editor_box.set_margin_top(12)
+        editor_box.set_margin_bottom(12)
+        editor_box.set_margin_start(8)
+        editor_box.set_margin_end(14)
+
+        self.info_lbl = Gtk.Label(label="Sauvegarde automatique active", xalign=0)
+        self.info_lbl.get_style_context().add_class("nacre-subtitle")
+        editor_box.pack_start(self.info_lbl, False, False, 0)
+
+        sc_ed = Gtk.ScrolledWindow()
+        self.tv = Gtk.TextView()
+        self.tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.tv.set_left_margin(14)
+        self.tv.set_right_margin(14)
+        self.tv.set_top_margin(12)
+        self.tv.set_bottom_margin(12)
+        self.buf = self.tv.get_buffer()
+        self.buf.connect("changed", self._schedule_save)
+        sc_ed.add(self.tv)
+        editor_box.pack_start(sc_ed, True, True, 0)
+        root.pack_start(editor_box, True, True, 0)
+
+        self._refresh_list()
+        if not self.listbox.get_children():
+            self._new_note(None)
+        else:
+            self.listbox.select_row(self.listbox.get_row_at_index(0))
+
+        self.connect("destroy", self._on_close)
+
+    def _load_css(self):
+        if os.path.exists(CSS_PATH):
+            p = Gtk.CssProvider()
+            p.load_from_path(CSS_PATH)
+            Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), p, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        if os.path.exists(SETTINGS_PATH):
+            try:
+                with open(SETTINGS_PATH, encoding="utf-8") as f:
+                    if json.load(f).get("theme") == "dark":
+                        self.get_style_context().add_class("dark-mode")
+            except Exception:
+                pass
+
+    def _refresh_list(self):
+        for c in self.listbox.get_children():
+            self.listbox.remove(c)
+        for fn in sorted(os.listdir(NOTES_DIR)):
+            if fn.endswith(".txt"):
+                row = Gtk.ListBoxRow()
+                row.filename = fn
+                lbl = Gtk.Label(label=fn[:-4], xalign=0)
+                lbl.set_margin_top(6)
+                lbl.set_margin_bottom(6)
+                lbl.set_margin_start(8)
+                row.add(lbl)
+                self.listbox.add(row)
+        self.listbox.show_all()
+
+    def _new_note(self, _btn):
+        i = 1
+        while os.path.exists(os.path.join(NOTES_DIR, f"Note_{i}.txt")):
+            i += 1
+        fn = f"Note_{i}.txt"
+        with open(os.path.join(NOTES_DIR, fn), "w", encoding="utf-8") as f:
+            f.write("")
+        self._refresh_list()
+        for row in self.listbox.get_children():
+            if getattr(row, "filename", None) == fn:
+                self.listbox.select_row(row)
+                break
+
+    def _on_select(self, _lb, row):
+        self._save_now()
+        if not row or not hasattr(row, "filename"):
+            return
+        self.current_file = os.path.join(NOTES_DIR, row.filename)
+        try:
+            with open(self.current_file, "r", encoding="utf-8") as f:
+                text = f.read()
+        except Exception:
+            text = ""
+        self.buf.set_text(text)
+        self._update_word_count()
+
+    def _schedule_save(self, _buf):
+        self._update_word_count()
+        if self.save_timer:
+            GLib.source_remove(self.save_timer)
+        self.save_timer = GLib.timeout_add(800, self._save_now)
+
+    def _update_word_count(self):
+        txt = self.buf.get_text(self.buf.get_start_iter(), self.buf.get_end_iter(), True)
+        words = len(txt.split())
+        name = os.path.basename(self.current_file)[:-4] if self.current_file else ""
+        self.info_lbl.set_text(f"{name} · {words} mot(s) · Enregistré automatiquement")
+
+    def _save_now(self):
+        self.save_timer = None
+        if self.current_file:
+            txt = self.buf.get_text(self.buf.get_start_iter(), self.buf.get_end_iter(), True)
+            with open(self.current_file, "w", encoding="utf-8") as f:
+                f.write(txt)
+        return False
+
+    def _delete_note(self, _btn):
+        if self.current_file and os.path.exists(self.current_file):
+            os.remove(self.current_file)
+            self.current_file = None
+            self.buf.set_text("")
+            self._refresh_list()
+
+    def _on_close(self, _w):
+        self._save_now()
+        Gtk.main_quit()
+
+
+if __name__ == "__main__":
+    app = NacreNotesApp()
+    app.show_all()
+    Gtk.main()

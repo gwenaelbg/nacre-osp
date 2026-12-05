@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Google Chrome
+Comment=Navigateur Web rapide (cache en RAM 16 Go)
+Exec=/usr/local/bin/nacre-chrome %U
+Icon=google-chrome
+Terminal=false
+Type=Application
+Categories=Network;WebBrowser;

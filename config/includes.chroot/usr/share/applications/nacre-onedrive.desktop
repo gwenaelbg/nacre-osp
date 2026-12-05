@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Microsoft OneDrive
+Comment=Connecter et synchroniser vos fichiers OneDrive (cache en RAM 16 Go)
+Exec=/usr/local/bin/nacre-onedrive
+Icon=nacre-onedrive
+Terminal=false
+Type=Application
+Categories=Network;Office;Utility;

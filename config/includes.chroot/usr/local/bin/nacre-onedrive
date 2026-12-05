@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""
+Nacre OneDrive — Connexion et synchronisation native Microsoft OneDrive
+- Authentification officielle Microsoft OAuth2 via Google Chrome (rclone authorize)
+- Détection automatique Personal / Office 365 (Graph API)
+- Montage natif dans ~/OneDrive (accessible dans Thunar et LibreOffice)
+- Cache VFS placé en RAM (/tmp) pour exploiter les 16 Go DDR3 sans user le disque
+"""
+import configparser
+import json
+import os
+import shutil
+import subprocess
+import threading
+import urllib.request
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+CONF_DIR = os.path.expanduser("~/.config/nacre")
+SETTINGS_PATH = os.path.join(CONF_DIR, "settings.json")
+CSS_PATH = os.path.join(CONF_DIR, "theme.css")
+RCLONE_DIR = os.path.expanduser("~/.config/rclone")
+RCLONE_CONF = os.path.join(RCLONE_DIR, "rclone.conf")
+MOUNT_DIR = os.path.expanduser("~/OneDrive")
+CACHE_DIR = f"/tmp/nacre-onedrive-cache-{os.getenv('USER', 'nacre')}"
+
+
+def run_cmd(cmd, timeout=20):
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return res.returncode, res.stdout.strip(), res.stderr.strip()
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+def extract_oauth_token_json(text):
+    """Extrait proprement l'objet JSON contenant access_token, même sur plusieurs lignes."""
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        pos = text.find("{", idx)
+        if pos == -1:
+            return None, None
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+            if isinstance(obj, dict) and "access_token" in obj:
+                return json.dumps(obj, separators=(",", ":")), obj
+            idx = end
+        except Exception:
+            idx = pos + 1
+
+
+def unmount_onedrive():
+    cmd = ["fusermount3", "-u", MOUNT_DIR] if shutil.which("fusermount3") else ["fusermount", "-u", MOUNT_DIR]
+    rc, _, _ = run_cmd(cmd, timeout=10)
+    if rc != 0:
+        run_cmd(["umount", "-l", MOUNT_DIR], timeout=10)
+
+
+def is_configured():
+    if not os.path.exists(RCLONE_CONF):
+        return False
+    try:
+        with open(RCLONE_CONF, "r", encoding="utf-8") as f:
+            return "[onedrive]" in f.read()
+    except Exception:
+        return False
+
+
+def is_mounted():
+    rc, _, _ = run_cmd(["mountpoint", "-q", MOUNT_DIR], timeout=5)
+    return rc == 0
+
+
+def query_onedrive_meta(access_token):
+    req = urllib.request.Request(
+        "https://graph.microsoft.com/v1.0/me/drive",
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    drive_id = data.get("id", "")
+    drive_type = data.get("driveType", "personal")
+    owner = data.get("owner", {}).get("user", {}).get("displayName", "Compte Microsoft")
+    return drive_id, drive_type, owner
+
+
+class NacreOneDriveApp(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Microsoft OneDrive — Nacre OS")
+        self.set_default_size(680, 440)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        os.makedirs(MOUNT_DIR, exist_ok=True)
+        self._load_css()
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        root.get_style_context().add_class("nacre-bg")
+        root.set_margin_top(22)
+        root.set_margin_bottom(22)
+        root.set_margin_start(26)
+        root.set_margin_end(26)
+        self.add(root)
+
+        title = Gtk.Label(label="Microsoft OneDrive", xalign=0)
+        title.get_style_context().add_class("nacre-title")
+        root.pack_start(title, False, False, 0)
+
+        sub = Gtk.Label(
+            label="Accédez à vos documents OneDrive directement dans Fichiers (Thunar) et LibreOffice.\n"
+                  "Le cache reste en RAM (16 Go DDR3) pour économiser la batterie et le disque.",
+            xalign=0,
+        )
+        sub.get_style_context().add_class("nacre-subtitle")
+        sub.set_line_wrap(True)
+        root.pack_start(sub, False, False, 0)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card.get_style_context().add_class("nacre-card")
+
+        self.lbl_state = Gtk.Label(label="", xalign=0)
+        self.lbl_state.get_style_context().add_class("nacre-section")
+        card.pack_start(self.lbl_state, False, False, 0)
+
+        self.lbl_detail = Gtk.Label(label="", xalign=0)
+        self.lbl_detail.get_style_context().add_class("nacre-subtitle")
+        self.lbl_detail.set_line_wrap(True)
+        card.pack_start(self.lbl_detail, False, False, 0)
+
+        self.spinner = Gtk.Spinner()
+        card.pack_start(self.spinner, False, False, 0)
+
+        row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.btn_connect = Gtk.Button(label="Connecter mon compte Microsoft")
+        self.btn_connect.get_style_context().add_class("nacre-primary")
+        self.btn_connect.connect("clicked", self._on_connect)
+
+        self.btn_open_dir = Gtk.Button(label="Ouvrir ~/OneDrive")
+        self.btn_open_dir.get_style_context().add_class("nacre-secondary")
+        self.btn_open_dir.connect("clicked", lambda _b: subprocess.Popen(["thunar", MOUNT_DIR]))
+
+        self.btn_open_web = Gtk.Button(label="Ouvrir dans Chrome (Web)")
+        self.btn_open_web.get_style_context().add_class("nacre-secondary")
+        self.btn_open_web.connect("clicked", lambda _b: subprocess.Popen(["/usr/local/bin/nacre-chrome", "https://onedrive.live.com"]))
+
+        row1.pack_start(self.btn_connect, False, False, 0)
+        row1.pack_start(self.btn_open_dir, False, False, 0)
+        row1.pack_end(self.btn_open_web, False, False, 0)
+        card.pack_start(row1, False, False, 0)
+
+        row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.btn_mount = Gtk.Button(label="Monter maintenant")
+        self.btn_mount.get_style_context().add_class("nacre-secondary")
+        self.btn_mount.connect("clicked", self._on_mount_toggle)
+
+        self.btn_logout = Gtk.Button(label="Déconnecter le compte")
+        self.btn_logout.get_style_context().add_class("nacre-danger")
+        self.btn_logout.connect("clicked", self._on_disconnect)
+
+        row2.pack_start(self.btn_mount, False, False, 0)
+        row2.pack_end(self.btn_logout, False, False, 0)
+        card.pack_start(row2, False, False, 0)
+
+        root.pack_start(card, True, True, 0)
+        self._refresh_ui()
+        self.connect("destroy", Gtk.main_quit)
+
+    def _load_css(self):
+        if os.path.exists(CSS_PATH):
+            p = Gtk.CssProvider()
+            p.load_from_path(CSS_PATH)
+            Gtk.StyleContext.add_provider_for_screen(
+                Gdk.Screen.get_default(), p, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+        if os.path.exists(SETTINGS_PATH):
+            try:
+                with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                    if json.load(f).get("theme") == "dark":
+                        self.get_style_context().add_class("dark-mode")
+            except Exception:
+                pass
+
+    def _refresh_ui(self, custom_msg=None):
+        conf = is_configured()
+        mnt = is_mounted()
+        if conf and mnt:
+            self.lbl_state.set_text("● OneDrive connecté et monté")
+            self.lbl_detail.set_text(custom_msg or f"Dossier synchronisé actif : {MOUNT_DIR} (cache RAM : {CACHE_DIR})")
+            self.btn_mount.set_label("Démonter OneDrive")
+            self.btn_mount.set_sensitive(True)
+            self.btn_open_dir.set_sensitive(True)
+            self.btn_logout.set_sensitive(True)
+        elif conf:
+            self.lbl_state.set_text("○ Compte OneDrive configuré (non monté)")
+            self.lbl_detail.set_text(custom_msg or "Cliquez sur « Monter maintenant » pour accéder à vos fichiers dans ~/OneDrive.")
+            self.btn_mount.set_label("Monter maintenant")
+            self.btn_mount.set_sensitive(True)
+            self.btn_open_dir.set_sensitive(False)
+            self.btn_logout.set_sensitive(True)
+        else:
+            self.lbl_state.set_text("○ Aucun compte OneDrive connecté")
+            self.lbl_detail.set_text(
+                custom_msg or "Cliquez sur « Connecter mon compte Microsoft » : Google Chrome s'ouvrira sur la page officielle de connexion Microsoft."
+            )
+            self.btn_mount.set_label("Monter maintenant")
+            self.btn_mount.set_sensitive(False)
+            self.btn_open_dir.set_sensitive(False)
+            self.btn_logout.set_sensitive(False)
+
+    def _on_connect(self, _btn):
+        self.btn_connect.set_sensitive(False)
+        self.spinner.start()
+        self.lbl_state.set_text("Authentification Microsoft en cours...")
+        self.lbl_detail.set_text("Connectez-vous dans la fenêtre Google Chrome qui vient de s'ouvrir, puis autorisez l'accès.")
+
+        def worker():
+            env = os.environ.copy()
+            env["BROWSER"] = "/usr/local/bin/nacre-chrome"
+            try:
+                proc = subprocess.run(
+                    ["rclone", "authorize", "onedrive"],
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    env=env,
+                    check=False,
+                )
+                combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                token_str, token_obj = extract_oauth_token_json(combined)
+                if proc.returncode != 0 or not token_str or not token_obj:
+                    err_msg = "Authentification annulée ou expirée. Vérifiez votre connexion Internet et réessayez."
+                    GLib.idle_add(self._finish_connect, False, err_msg)
+                    return
+
+                drive_id, drive_type, owner = query_onedrive_meta(token_obj["access_token"])
+
+                os.makedirs(RCLONE_DIR, exist_ok=True)
+                cp = configparser.RawConfigParser()
+                if os.path.exists(RCLONE_CONF):
+                    cp.read(RCLONE_CONF, encoding="utf-8")
+                cp["onedrive"] = {
+                    "type": "onedrive",
+                    "token": token_str,
+                    "drive_id": drive_id,
+                    "drive_type": drive_type,
+                }
+                with open(RCLONE_CONF, "w", encoding="utf-8") as f:
+                    cp.write(f)
+                os.chmod(RCLONE_CONF, 0o600)
+
+                run_cmd(["/usr/local/bin/nacre-session-init"], timeout=10)
+                run_cmd(["/usr/local/bin/nacre-onedrive-automount"], timeout=25)
+                GLib.idle_add(
+                    self._finish_connect,
+                    True,
+                    f"Connecté en tant que {owner} ({drive_type}). Vos fichiers sont prêts dans ~/OneDrive.",
+                )
+            except Exception as exc:
+                GLib.idle_add(self._finish_connect, False, f"Erreur lors de la connexion : {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_connect(self, _ok, msg):
+        self.spinner.stop()
+        self.btn_connect.set_sensitive(True)
+        self._refresh_ui(msg)
+
+    def _on_mount_toggle(self, _btn):
+        if is_mounted():
+            unmount_onedrive()
+            self._refresh_ui("OneDrive démonté proprement.")
+        else:
+            self.lbl_detail.set_text("Montage de ~/OneDrive en cours...")
+            threading.Thread(
+                target=lambda: (
+                    run_cmd(["/usr/local/bin/nacre-onedrive-automount"], timeout=25),
+                    GLib.idle_add(self._refresh_ui, None),
+                ),
+                daemon=True,
+            ).start()
+
+    def _on_disconnect(self, _btn):
+        if is_mounted():
+            unmount_onedrive()
+        if os.path.exists(RCLONE_CONF):
+            cp = configparser.RawConfigParser()
+            cp.read(RCLONE_CONF, encoding="utf-8")
+            cp.remove_section("onedrive")
+            with open(RCLONE_CONF, "w", encoding="utf-8") as f:
+                cp.write(f)
+            os.chmod(RCLONE_CONF, 0o600)
+        self._refresh_ui("Compte OneDrive déconnecté et jeton supprimé de cet appareil.")
+
+
+if __name__ == "__main__":
+    app = NacreOneDriveApp()
+    app.show_all()
+    Gtk.main()

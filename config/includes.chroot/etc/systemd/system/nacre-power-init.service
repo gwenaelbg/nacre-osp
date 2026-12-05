@@ -1,0 +1,10 @@
+[Unit]
+Description=Nacre OS - Application du profil énergétique HP ProBook 6570b
+After=tlp.service local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/nacre-powerctl apply-saved
+
+[Install]
+WantedBy=multi-user.target

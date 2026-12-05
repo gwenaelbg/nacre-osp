@@ -1,0 +1,31 @@
+#!/bin/bash
+set -euo pipefail
+
+RCLONE_CONF="$HOME/.config/rclone/rclone.conf"
+MOUNT_DIR="$HOME/OneDrive"
+CACHE_DIR="/tmp/nacre-onedrive-cache-${USER}"
+
+[ -f "$RCLONE_CONF" ] || exit 0
+grep -q '^\[onedrive\]' "$RCLONE_CONF" || exit 0
+
+mkdir -p "$MOUNT_DIR" "$CACHE_DIR"
+
+if mountpoint -q "$MOUNT_DIR" 2>/dev/null; then
+    exit 0
+fi
+
+# Supprime un éventuel fichier marqueur résiduel pour garantir un point de montage vide
+rm -f "$MOUNT_DIR/.nacre-keep" 2>/dev/null || true
+
+if command -v nm-online >/dev/null 2>&1; then
+    nm-online -q -t 30 || exit 0
+fi
+
+rclone mount onedrive: "$MOUNT_DIR" \
+    --vfs-cache-mode writes \
+    --vfs-cache-max-age 15m \
+    --vfs-cache-max-size 1G \
+    --cache-dir "$CACHE_DIR" \
+    --dir-cache-time 5m \
+    --poll-interval 1m \
+    --daemon

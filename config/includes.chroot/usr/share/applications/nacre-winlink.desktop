@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Liaison PC Windows (HP Pavilion)
+Comment=Transfert direct sans logiciel, partage réseau SMB et Bureau à distance
+Exec=/usr/local/bin/nacre-winlink
+Icon=nacre-winlink
+Terminal=false
+Type=Application
+Categories=Network;System;Utility;

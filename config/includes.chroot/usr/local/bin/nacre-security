@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+"""
+Nacre Shield — Centre Antivirus, Protection Wi-Fi Public & Sécurité Multicouche
+- Moteur antivirus réel ClamAV (clamdscan / clamscan)
+- Protection Wi-Fi Public : DNS chiffré DoT, MAC aléatoire, mode furtif, pause portail captif & VPN WireGuard
+- Analyse heuristique complémentaire (doubles extensions, SHA-256)
+- Gestionnaire de quarantaine sécurisé (~/.nacre_quarantine)
+- Contrôle du pare-feu UFW, du bouclier USB et des mises à jour de signatures
+"""
+import hashlib
+import json
+import os
+import subprocess
+import threading
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+CONF_DIR = os.path.expanduser("~/.config/nacre")
+SETTINGS_PATH = os.path.join(CONF_DIR, "settings.json")
+CSS_PATH = os.path.join(CONF_DIR, "theme.css")
+QUAR_DIR = os.path.expanduser("~/.nacre_quarantine")
+USER_LOG = os.path.expanduser("~/.local/share/nacre/shield-user.log")
+SYS_LOG = "/var/log/nacre/shield.log"
+
+SUSPICIOUS_DOUBLE_EXT = (
+    ".pdf.exe", ".doc.exe", ".docx.exe", ".xls.exe", ".jpg.exe",
+    ".png.exe", ".txt.scr", ".pdf.bat", ".docx.vbs", ".zip.js", ".pdf.sh"
+)
+
+
+def run_cmd(cmd, timeout=30):
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return res.returncode, res.stdout.strip(), res.stderr.strip()
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class NacreSecurityApp(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Nacre Shield — Sécurité, Antivirus & Wi-Fi Public")
+        self.set_default_size(880, 620)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        os.makedirs(QUAR_DIR, exist_ok=True)
+        os.chmod(QUAR_DIR, 0o700)
+
+        self.scanning = False
+        self._initializing = True
+        self._load_css()
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        root.get_style_context().add_class("nacre-bg")
+        root.set_margin_top(18)
+        root.set_margin_bottom(18)
+        root.set_margin_start(22)
+        root.set_margin_end(22)
+        self.add(root)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        title = Gtk.Label(label="Nacre Shield — Protection Complète", xalign=0)
+        title.get_style_context().add_class("nacre-title")
+        sub = Gtk.Label(
+            label="Antivirus ClamAV · Protection Wi-Fi Public (DoT/MAC/Furtif/WireGuard) · USB Guard · Pare-feu UFW",
+            xalign=0,
+        )
+        sub.get_style_context().add_class("nacre-subtitle")
+        tbox.pack_start(title, False, False, 0)
+        tbox.pack_start(sub, False, False, 0)
+        hdr.pack_start(tbox, True, True, 0)
+
+        self.badge_status = Gtk.Label(label="● Système protégé")
+        self.badge_status.get_style_context().add_class("status-ok")
+        hdr.pack_end(self.badge_status, False, False, 0)
+        root.pack_start(hdr, False, False, 0)
+
+        nb = Gtk.Notebook()
+        nb.append_page(self._build_tab_scan(), Gtk.Label(label="Analyse Antivirus"))
+        nb.append_page(self._build_tab_public_wifi(), Gtk.Label(label="Wi-Fi Public & VPN"))
+        nb.append_page(self._build_tab_shields(), Gtk.Label(label="Boucliers & Pare-feu"))
+        nb.append_page(self._build_tab_quarantine(), Gtk.Label(label="Quarantaine"))
+        nb.append_page(self._build_tab_logs(), Gtk.Label(label="Journal"))
+        root.pack_start(nb, True, True, 0)
+
+        self._refresh_status()
+        self._refresh_quarantine()
+        self._refresh_logs()
+        self.connect("destroy", Gtk.main_quit)
+
+    def _load_css(self):
+        if os.path.exists(CSS_PATH):
+            provider = Gtk.CssProvider()
+            provider.load_from_path(CSS_PATH)
+            Gtk.StyleContext.add_provider_for_screen(
+                Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+        if os.path.exists(SETTINGS_PATH):
+            try:
+                with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                    if json.load(f).get("theme") == "dark":
+                        self.get_style_context().add_class("dark-mode")
+            except Exception:
+                pass
+
+    def _build_tab_scan(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_margin_top(14)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card.get_style_context().add_class("nacre-card")
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.btn_quick = Gtk.Button(label="Analyse Rapide (Dossier local)")
+        self.btn_quick.get_style_context().add_class("nacre-primary")
+        self.btn_quick.connect("clicked", lambda _b: self._start_scan(os.path.expanduser("~"), "Analyse Rapide", skip_cloud=True))
+
+        self.btn_custom = Gtk.Button(label="Analyser un dossier / Clé USB...")
+        self.btn_custom.get_style_context().add_class("nacre-secondary")
+        self.btn_custom.connect("clicked", self._on_pick_folder)
+
+        self.btn_update = Gtk.Button(label="Mettre à jour les signatures")
+        self.btn_update.get_style_context().add_class("nacre-secondary")
+        self.btn_update.connect("clicked", self._on_update_db)
+
+        btn_row.pack_start(self.btn_quick, False, False, 0)
+        btn_row.pack_start(self.btn_custom, False, False, 0)
+        btn_row.pack_end(self.btn_update, False, False, 0)
+        card.pack_start(btn_row, False, False, 0)
+
+        self.scan_status = Gtk.Label(label="Prêt. Aucune analyse en cours (0 % CPU utilisé).", xalign=0)
+        card.pack_start(self.scan_status, False, False, 0)
+
+        self.scan_bar = Gtk.ProgressBar()
+        card.pack_start(self.scan_bar, False, False, 0)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_min_content_height(260)
+        self.scan_tv = Gtk.TextView()
+        self.scan_tv.set_editable(False)
+        self.scan_tv.set_monospace(True)
+        self.scan_buf = self.scan_tv.get_buffer()
+        scroll.add(self.scan_tv)
+        card.pack_start(scroll, True, True, 0)
+
+        box.pack_start(card, True, True, 0)
+        return box
+
+    def _build_tab_public_wifi(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_margin_top(14)
+
+        card1 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card1.get_style_context().add_class("nacre-card")
+
+        self.sw_pubwifi = self._add_switch_row(
+            card1,
+            "Bouclier Wi-Fi Public (DNS chiffré DoT + MAC aléatoire + Mode furtif)",
+            "Chiffre vos requêtes DNS (Quad9/Cloudflare), masque votre MAC et isole votre PC sur le réseau local.",
+            self._toggle_public_wifi,
+        )
+        self.sw_pubauto = self._add_switch_row(
+            card1,
+            "Activation automatique sur les réseaux ouverts",
+            "Active le bouclier dès que vous rejoignez un Wi-Fi public sans mot de passe (café, gare, hôtel).",
+            self._toggle_public_wifi_auto,
+        )
+
+        cp_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        lbl_cp = Gtk.Label(
+            label="Un portail de connexion Wi-Fi d'hôtel ou de gare ne s'ouvre pas ?",
+            xalign=0,
+        )
+        lbl_cp.get_style_context().add_class("nacre-subtitle")
+        btn_cp = Gtk.Button(label="Pause DNS strict (2 min)")
+        btn_cp.get_style_context().add_class("nacre-secondary")
+        btn_cp.connect("clicked", self._on_captive_pause)
+        cp_row.pack_start(lbl_cp, True, True, 0)
+        cp_row.pack_end(btn_cp, False, False, 0)
+        card1.pack_start(cp_row, False, False, 0)
+        box.pack_start(card1, False, False, 0)
+
+        # Carte VPN WireGuard natif
+        card2 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card2.get_style_context().add_class("nacre-card")
+
+        lbl_wg = Gtk.Label(label="Tunnel VPN WireGuard (chiffrement total du trafic)", xalign=0)
+        lbl_wg.get_style_context().add_class("nacre-section")
+        card2.pack_start(lbl_wg, False, False, 0)
+
+        self.lbl_wg_state = Gtk.Label(label="État VPN : inactif", xalign=0)
+        self.lbl_wg_state.get_style_context().add_class("nacre-subtitle")
+        card2.pack_start(self.lbl_wg_state, False, False, 0)
+
+        wg_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        btn_imp = Gtk.Button(label="Importer un profil .conf WireGuard...")
+        btn_imp.get_style_context().add_class("nacre-secondary")
+        btn_imp.connect("clicked", self._on_import_wg)
+
+        btn_up = Gtk.Button(label="Activer le VPN")
+        btn_up.get_style_context().add_class("nacre-primary")
+        btn_up.connect("clicked", self._on_wg_up)
+
+        btn_down = Gtk.Button(label="Couper le VPN")
+        btn_down.get_style_context().add_class("nacre-secondary")
+        btn_down.connect("clicked", self._on_wg_down)
+
+        wg_btns.pack_start(btn_imp, False, False, 0)
+        wg_btns.pack_end(btn_down, False, False, 0)
+        wg_btns.pack_end(btn_up, False, False, 0)
+        card2.pack_start(wg_btns, False, False, 0)
+        box.pack_start(card2, False, False, 0)
+        return box
+
+    def _build_tab_shields(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(14)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        card.get_style_context().add_class("nacre-card")
+
+        self.sw_fw = self._add_switch_row(card, "Pare-feu réseau UFW", "Bloque automatiquement les ports entrants non sollicités.", self._toggle_fw)
+        self.sw_usb = self._add_switch_row(card, "Nacre USB Guard", "Analyse automatiquement toute clé USB dès son insertion.", self._toggle_usb)
+        self.sw_rt = self._add_switch_row(card, "Bouclier Téléchargements Chrome", "Scanne chaque fichier téléchargé en temps réel (0 % CPU au repos).", self._toggle_rt)
+        self.sw_ram = self._add_switch_row(card, "Moteur ClamAV résident en RAM", "Utilise ~1,2 Go sur vos 16 Go DDR3 pour des analyses instantanées.", self._toggle_daemon)
+
+        box.pack_start(card, False, False, 0)
+        return box
+
+    def _add_switch_row(self, parent, title, desc, callback):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        tb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        l1 = Gtk.Label(label=title, xalign=0)
+        l1.get_style_context().add_class("nacre-section")
+        l2 = Gtk.Label(label=desc, xalign=0)
+        l2.get_style_context().add_class("nacre-subtitle")
+        l2.set_line_wrap(True)
+        tb.pack_start(l1, False, False, 0)
+        tb.pack_start(l2, False, False, 0)
+        sw = Gtk.Switch()
+        sw.set_valign(Gtk.Align.CENTER)
+        sw.connect("state-set", callback)
+        row.pack_start(tb, True, True, 0)
+        row.pack_end(sw, False, False, 0)
+        parent.pack_start(row, False, False, 0)
+        return sw
+
+    def _build_tab_quarantine(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(14)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card.get_style_context().add_class("nacre-card")
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_min_content_height(300)
+        self.quar_list = Gtk.ListBox()
+        scroll.add(self.quar_list)
+        card.pack_start(scroll, True, True, 0)
+
+        acts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        btn_ref = Gtk.Button(label="Actualiser")
+        btn_ref.get_style_context().add_class("nacre-secondary")
+        btn_ref.connect("clicked", lambda _b: self._refresh_quarantine())
+
+        btn_del = Gtk.Button(label="Supprimer définitivement")
+        btn_del.get_style_context().add_class("nacre-danger")
+        btn_del.connect("clicked", self._delete_quarantine_item)
+
+        acts.pack_start(btn_ref, False, False, 0)
+        acts.pack_end(btn_del, False, False, 0)
+        card.pack_start(acts, False, False, 0)
+        box.pack_start(card, True, True, 0)
+        return box
+
+    def _build_tab_logs(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(14)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card.get_style_context().add_class("nacre-card")
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_min_content_height(320)
+        self.log_tv = Gtk.TextView()
+        self.log_tv.set_editable(False)
+        self.log_tv.set_monospace(True)
+        scroll.add(self.log_tv)
+        card.pack_start(scroll, True, True, 0)
+
+        btn = Gtk.Button(label="Actualiser le journal")
+        btn.get_style_context().add_class("nacre-secondary")
+        btn.connect("clicked", lambda _b: self._refresh_logs())
+        card.pack_start(btn, False, False, 0)
+        box.pack_start(card, True, True, 0)
+        return box
+
+    def _append_scan_log(self, text):
+        end = self.scan_buf.get_end_iter()
+        self.scan_buf.insert(end, text + "\n")
+
+    def _on_pick_folder(self, _btn):
+        dlg = Gtk.FileChooserDialog(
+            title="Choisir un dossier ou une clé USB à analyser",
+            parent=self,
+            action=Gtk.FileChooserAction.SELECT_FOLDER,
+        )
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, "Analyser", Gtk.ResponseType.OK)
+        if dlg.run() == Gtk.ResponseType.OK:
+            folder = dlg.get_filename()
+            dlg.destroy()
+            if folder:
+                self._start_scan(folder, f"Analyse ciblée ({os.path.basename(folder)})", skip_cloud=False)
+        else:
+            dlg.destroy()
+
+    def _start_scan(self, target_dir, label, skip_cloud=True):
+        if self.scanning:
+            return
+        self.scanning = True
+        self.btn_quick.set_sensitive(False)
+        self.btn_custom.set_sensitive(False)
+        self.scan_buf.set_text("")
+        self.scan_status.set_text(f"{label} en cours sur {target_dir}...")
+        self.scan_bar.set_fraction(0.05)
+
+        def worker():
+            GLib.idle_add(self._append_scan_log, f"=== {label} : {target_dir} ===")
+            heuristic_hits = []
+            scanned_heur = 0
+            excluded = {".nacre_quarantine", ".cache", ".git"}
+            if skip_cloud:
+                excluded.update({"OneDrive", "Google-Drive"})
+
+            for root_dir, dirs, files in os.walk(target_dir):
+                dirs[:] = [d for d in dirs if d not in excluded]
+                for fn in files:
+                    low = fn.lower()
+                    full = os.path.join(root_dir, fn)
+                    scanned_heur += 1
+                    if low.endswith(SUSPICIOUS_DOUBLE_EXT):
+                        heuristic_hits.append((full, "Heuristique: double extension trompeuse"))
+            GLib.idle_add(self._append_scan_log, f"[Heuristique] {scanned_heur} fichier(s) inspecté(s), {len(heuristic_hits)} alerte(s).")
+            GLib.idle_add(self.scan_bar.set_fraction, 0.35)
+
+            for path, reason in heuristic_hits:
+                try:
+                    digest = sha256_file(path)[:16]
+                except Exception:
+                    digest = "n/d"
+                GLib.idle_add(self._append_scan_log, f"  [ALERTE] {path} ({reason}, SHA256={digest}...)")
+
+            GLib.idle_add(self._append_scan_log, "[ClamAV] Analyse des signatures virales en cours...")
+            scan_targets = [target_dir]
+            if skip_cloud:
+                try:
+                    filtered = [
+                        os.path.join(target_dir, e)
+                        for e in sorted(os.listdir(target_dir))
+                        if e not in excluded
+                    ]
+                    if filtered:
+                        scan_targets = filtered
+                except Exception:
+                    pass
+            rc_d, _, _ = run_cmd(["systemctl", "is-active", "--quiet", "clamav-daemon"])
+            if rc_d == 0:
+                cmd = ["clamdscan", "--fdpass", "--infected", f"--move={QUAR_DIR}"] + scan_targets
+            else:
+                cmd = [
+                    "clamscan", "-r", "--infected", "--max-filesize=50M", "--max-scansize=200M",
+                    r"--exclude-dir=\.nacre_quarantine",
+                    f"--move={QUAR_DIR}",
+                ] + scan_targets
+
+            rc, out, err = run_cmd(cmd, timeout=600)
+            if out:
+                GLib.idle_add(self._append_scan_log, out)
+            if err and rc not in (0, 1):
+                GLib.idle_add(self._append_scan_log, f"[Info] {err}")
+
+            for fn in os.listdir(QUAR_DIR):
+                try:
+                    os.chmod(os.path.join(QUAR_DIR, fn), 0o000)
+                except Exception:
+                    pass
+
+            summary = "Analyse terminée : menace(s) isolée(s) en quarantaine !" if (rc == 1 or heuristic_hits) else "Analyse terminée : aucune menace détectée."
+            GLib.idle_add(self._finish_scan, summary)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_scan(self, summary):
+        self.scanning = False
+        self.btn_quick.set_sensitive(True)
+        self.btn_custom.set_sensitive(True)
+        self.scan_bar.set_fraction(1.0)
+        self.scan_status.set_text(summary)
+        self._refresh_quarantine()
+        self._refresh_logs()
+
+    def _on_update_db(self, _btn):
+        self.scan_status.set_text("Mise à jour de la base de signatures virales ClamAV...")
+        self.btn_update.set_sensitive(False)
+
+        def worker():
+            rc, out, err = run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-shield-ctl", "update-db"], timeout=120)
+            msg = "Base antivirale à jour." if rc == 0 else f"Mise à jour impossible (vérifiez Internet) : {err or out}"
+            GLib.idle_add(self.scan_status.set_text, msg)
+            GLib.idle_add(self.btn_update.set_sensitive, True)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _save_setting(self, key, val):
+        data = {}
+        if os.path.exists(SETTINGS_PATH):
+            try:
+                with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                pass
+        data[key] = val
+        os.makedirs(CONF_DIR, exist_ok=True)
+        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+
+    def _refresh_status(self):
+        self._initializing = True
+        s = {}
+        if os.path.exists(SETTINGS_PATH):
+            try:
+                with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                    s = json.load(f)
+            except Exception:
+                pass
+        live = {}
+        _, out, _ = run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-shield-ctl", "status"], timeout=8)
+        for line in out.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                live[k.strip()] = v.strip()
+
+        fw_on = ("active" in live["ufw"].lower() and "inactive" not in live["ufw"].lower()) if "ufw" in live else bool(s.get("firewall", True))
+        usb_on = (live["usb_guard"] == "on") if "usb_guard" in live else bool(s.get("usb_guard", True))
+        pub_on = (live["public_wifi"] == "on") if "public_wifi" in live else bool(s.get("public_wifi_shield", False))
+        pub_auto = (live["public_wifi_auto"] == "on") if "public_wifi_auto" in live else bool(s.get("public_wifi_auto", True))
+        clamd_on = (live["clamd"] == "active") if "clamd" in live else bool(s.get("clamd_ram_mode", False))
+
+        self.sw_fw.set_active(fw_on)
+        self.sw_usb.set_active(usb_on)
+        self.sw_rt.set_active(bool(s.get("realtime_shield", True)))
+        self.sw_ram.set_active(clamd_on)
+        self.sw_pubwifi.set_active(pub_on)
+        self.sw_pubauto.set_active(pub_auto)
+        self._initializing = False
+        self._refresh_wg_status()
+
+    def _refresh_wg_status(self):
+        _, out, _ = run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-shield-ctl", "status"], timeout=8)
+        wg = "none"
+        for line in out.splitlines():
+            if line.startswith("wg_active="):
+                wg = line.split("=", 1)[1].strip()
+        if wg and wg != "none":
+            self.lbl_wg_state.set_text(f"● Tunnel WireGuard actif : {wg}")
+        else:
+            self.lbl_wg_state.set_text("○ Tunnel WireGuard inactif (importez un profil .conf pour l'activer)")
+
+    def _toggle_public_wifi(self, _sw, state):
+        if self._initializing:
+            return False
+        self._save_setting("public_wifi_shield", state)
+        run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-shield-ctl", "enable-public-wifi" if state else "disable-public-wifi"])
+        self._refresh_logs()
+        return False
+
+    def _toggle_public_wifi_auto(self, _sw, state):
+        if self._initializing:
+            return False
+        self._save_setting("public_wifi_auto", state)
+        run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-shield-ctl", "set-public-wifi-auto", "on" if state else "off"])
+        return False
+
+    def _on_captive_pause(self, _btn):
+        run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-shield-ctl", "captive-portal-pause"])
+        self.scan_status.set_text("DNS strict mis en pause 2 minutes pour portail captif ; reverrouillage automatique ensuite.")
+
+    def _on_import_wg(self, _btn):
+        dlg = Gtk.FileChooserDialog(
+            title="Importer un profil VPN WireGuard (.conf)",
+            parent=self,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, "Importer", Gtk.ResponseType.OK)
+        flt = Gtk.FileFilter()
+        flt.set_name("Configuration WireGuard (*.conf)")
+        flt.add_pattern("*.conf")
+        dlg.add_filter(flt)
+        if dlg.run() == Gtk.ResponseType.OK:
+            path = dlg.get_filename()
+            dlg.destroy()
+            if path:
+                rc, _, err = run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-shield-ctl", "wg-import", path], timeout=15)
+                if rc == 0:
+                    self.lbl_wg_state.set_text("Profil WireGuard importé (prêt à être activé).")
+                else:
+                    self.lbl_wg_state.set_text(f"Erreur d'import : {err}")
+        else:
+            dlg.destroy()
+
+    def _on_wg_up(self, _btn):
+        rc, _, err = run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-shield-ctl", "wg-up"], timeout=15)
+        if rc != 0:
+            self.lbl_wg_state.set_text(f"Impossible d'activer le VPN : {err or 'importez d’abord un fichier .conf'}")
+        else:
+            self._refresh_wg_status()
+
+    def _on_wg_down(self, _btn):
+        run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-shield-ctl", "wg-down"], timeout=15)
+        self._refresh_wg_status()
+
+    def _toggle_fw(self, _sw, state):
+        if self._initializing:
+            return False
+        self._save_setting("firewall", state)
+        run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-shield-ctl", "enable-firewall" if state else "disable-firewall"])
+        return False
+
+    def _toggle_usb(self, _sw, state):
+        if self._initializing:
+            return False
+        self._save_setting("usb_guard", state)
+        run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-shield-ctl", "set-usb-guard", "on" if state else "off"])
+        return False
+
+    def _toggle_rt(self, _sw, state):
+        if self._initializing:
+            return False
+        self._save_setting("realtime_shield", state)
+        return False
+
+    def _toggle_daemon(self, _sw, state):
+        if self._initializing:
+            return False
+        self._save_setting("clamd_ram_mode", state)
+        threading.Thread(
+            target=lambda: run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-shield-ctl", "enable-daemon" if state else "disable-daemon"]),
+            daemon=True,
+        ).start()
+        return False
+
+    def _refresh_quarantine(self):
+        for c in self.quar_list.get_children():
+            self.quar_list.remove(c)
+        items = sorted(os.listdir(QUAR_DIR)) if os.path.exists(QUAR_DIR) else []
+        if not items:
+            lbl = Gtk.Label(label="La quarantaine est vide. Aucune menace isolée.")
+            lbl.set_margin_top(16)
+            lbl.set_margin_bottom(16)
+            self.quar_list.add(lbl)
+        else:
+            for fn in items:
+                row = Gtk.ListBoxRow()
+                row.filename = fn
+                lbl = Gtk.Label(label=f"🔒  {fn}", xalign=0)
+                lbl.set_margin_top(8)
+                lbl.set_margin_bottom(8)
+                lbl.set_margin_start(10)
+                row.add(lbl)
+                self.quar_list.add(row)
+        self.quar_list.show_all()
+
+    def _delete_quarantine_item(self, _btn):
+        row = self.quar_list.get_selected_row()
+        if not row or not hasattr(row, "filename"):
+            return
+        full = os.path.join(QUAR_DIR, row.filename)
+        try:
+            os.chmod(full, 0o600)
+            os.remove(full)
+        except Exception:
+            pass
+        self._refresh_quarantine()
+
+    def _refresh_logs(self):
+        chunks = []
+        for p in (USER_LOG, SYS_LOG):
+            if os.path.exists(p):
+                try:
+                    with open(p, "r", encoding="utf-8", errors="replace") as f:
+                        chunks.append(f.read().strip())
+                except Exception:
+                    pass
+        text = "\n".join([c for c in chunks if c]) or "Aucun événement de sécurité enregistré pour le moment."
+        self.log_tv.get_buffer().set_text(text)
+
+
+if __name__ == "__main__":
+    app = NacreSecurityApp()
+    app.show_all()
+    Gtk.main()

@@ -1,0 +1,2 @@
+# Déclenche Nacre USB Guard à chaque branchement d'une partition de stockage USB
+ACTION=="add", SUBSYSTEM=="block", ENV{ID_BUS}=="usb", ENV{DEVTYPE}=="partition", TAG+="systemd", ENV{SYSTEMD_WANTS}="nacre-usb-scan@%k.service"

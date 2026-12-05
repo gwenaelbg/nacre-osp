@@ -1,0 +1,33 @@
+#!/bin/bash
+set -euo pipefail
+
+# Crée les dossiers standards français avant le démarrage des services utilisateurs
+command -v xdg-user-dirs-update >/dev/null 2>&1 && xdg-user-dirs-update || true
+
+mkdir -p "$HOME/Documents" "$HOME/Téléchargements" "$HOME/OneDrive" "$HOME/Google-Drive" "$HOME/Transferts-Windows" "$HOME/.config/gtk-3.0" "$HOME/.config/nacre"
+
+BM_FILE="$HOME/.config/gtk-3.0/bookmarks"
+touch "$BM_FILE"
+for entry in \
+    "file://${HOME}/Documents Documents" \
+    "file://${HOME}/Google-Drive Google-Drive" \
+    "file://${HOME}/OneDrive OneDrive" \
+    "file://${HOME}/Transferts-Windows Transferts-Windows"; do
+    uri="${entry%% *}"
+    if ! grep -q "^${uri} " "$BM_FILE" 2>/dev/null; then
+        printf '%s\n' "$entry" >> "$BM_FILE"
+    fi
+done
+
+# Configure le Dock Plank style Apple (une seule fois à l'initialisation)
+PLANK_INIT_FLAG="$HOME/.config/nacre/plank_init_done"
+if [ ! -f "$PLANK_INIT_FLAG" ] && command -v dconf >/dev/null 2>&1; then
+    dconf write /net/launchpad/plank/docks/dock1/theme "'Nacre'" 2>/dev/null || true
+    dconf write /net/launchpad/plank/docks/dock1/icon-size 40 2>/dev/null || true
+    dconf write /net/launchpad/plank/docks/dock1/zoom-enabled true 2>/dev/null || true
+    dconf write /net/launchpad/plank/docks/dock1/zoom-percent 122 2>/dev/null || true
+    dconf write /net/launchpad/plank/docks/dock1/hide-mode "'window-dodge'" 2>/dev/null || true
+    dconf write /net/launchpad/plank/docks/dock1/position "'bottom'" 2>/dev/null || true
+    dconf write /net/launchpad/plank/docks/dock1/alignment "'center'" 2>/dev/null || true
+    touch "$PLANK_INIT_FLAG"
+fi

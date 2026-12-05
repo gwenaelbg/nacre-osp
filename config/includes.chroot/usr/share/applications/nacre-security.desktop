@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Nacre Shield (Antivirus)
+Comment=Centre Antivirus ClamAV, USB Guard et Pare-feu
+Exec=/usr/local/bin/nacre-security
+Icon=nacre-security
+Terminal=false
+Type=Application
+Categories=System;Security;

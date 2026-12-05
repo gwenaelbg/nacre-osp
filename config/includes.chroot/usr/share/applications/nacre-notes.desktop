@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Notes Nacre
+Comment=Bloc-notes rapide à sauvegarde instantanée
+Exec=/usr/local/bin/nacre-notes
+Icon=nacre-notes
+Terminal=false
+Type=Application
+Categories=Office;Utility;

@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""
+Nacre Google — Gestionnaire multi-comptes Google & Transfert sélectif
+- Ajoute un ou plusieurs comptes Google (OAuth2 officiel via Chrome / rclone)
+- Choisit précisément quoi transférer/synchroniser pour chaque compte :
+    * Montage natif Google Drive (~/Google-Drive/<compte>, cache RAM)
+    * Import local des documents (~/Documents/Import-Google-<compte>)
+    * Profil Google Chrome synchronisé (favoris, mots de passe, historique)
+    * Raccourcis Web (Gmail, Google Docs, Agenda)
+- Permet de choisir le compte actif au lancement de l'OS (mode sélecteur multi-comptes)
+"""
+import configparser
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import urllib.request
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+CONF_DIR = os.path.expanduser("~/.config/nacre")
+SETTINGS_PATH = os.path.join(CONF_DIR, "settings.json")
+ACCOUNTS_PATH = os.path.join(CONF_DIR, "google_accounts.json")
+CSS_PATH = os.path.join(CONF_DIR, "theme.css")
+RCLONE_DIR = os.path.expanduser("~/.config/rclone")
+RCLONE_CONF = os.path.join(RCLONE_DIR, "rclone.conf")
+GDRIVE_ROOT = os.path.expanduser("~/Google-Drive")
+APPS_DIR = os.path.expanduser("~/.local/share/applications")
+
+
+def run_cmd(cmd, timeout=30):
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return res.returncode, res.stdout.strip(), res.stderr.strip()
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+def slugify(text):
+    clean = re.sub(r"[^a-zA-Z0-9]+", "-", (text or "compte").lower()).strip("-")
+    return (clean[:24] or "compte")
+
+
+def extract_oauth_token_json(text):
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        pos = text.find("{", idx)
+        if pos == -1:
+            return None, None
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+            if isinstance(obj, dict) and "access_token" in obj:
+                return json.dumps(obj, separators=(",", ":")), obj
+            idx = end
+        except Exception:
+            idx = pos + 1
+
+
+def query_google_userinfo(access_token):
+    try:
+        req = urllib.request.Request(
+            "https://www.googleapis.com/oauth2/v3/userinfo",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return data.get("email", ""), data.get("name", "")
+    except Exception:
+        return "", ""
+
+
+def load_accounts_data():
+    default = {"ask_at_startup": True, "active_slug": "", "accounts": []}
+    if os.path.exists(ACCOUNTS_PATH):
+        try:
+            with open(ACCOUNTS_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get("accounts"), list):
+                default.update(data)
+        except Exception:
+            pass
+    return default
+
+
+def save_accounts_data(data):
+    os.makedirs(CONF_DIR, exist_ok=True)
+    with open(ACCOUNTS_PATH, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.chmod(ACCOUNTS_PATH, 0o600)
+
+
+def create_google_web_shortcuts(acc):
+    os.makedirs(APPS_DIR, exist_ok=True)
+    slug = acc["slug"]
+    label = acc.get("label") or acc.get("email") or slug
+    prof_arg = f'--profile-directory=Nacre-{slug}'
+    shortcuts = [
+        (f"nacre-gmail-{slug}.desktop", f"Gmail ({label})", "https://mail.google.com", "mail-client"),
+        (f"nacre-gdocs-{slug}.desktop", f"Google Docs ({label})", "https://docs.google.com", "libreoffice-writer"),
+        (f"nacre-gcal-{slug}.desktop", f"Google Agenda ({label})", "https://calendar.google.com", "x-office-calendar"),
+    ]
+    for fn, name, url, icon in shortcuts:
+        content = (
+            "[Desktop Entry]\n"
+            f"Name={name}\n"
+            f"Exec=/usr/local/bin/nacre-chrome {prof_arg} {url}\n"
+            f"Icon={icon}\n"
+            "Terminal=false\n"
+            "Type=Application\n"
+            "Categories=Network;Office;\n"
+        )
+        with open(os.path.join(APPS_DIR, fn), "w", encoding="utf-8") as f:
+            f.write(content)
+
+
+def remove_google_web_shortcuts(slug):
+    for prefix in ("nacre-gmail-", "nacre-gdocs-", "nacre-gcal-"):
+        p = os.path.join(APPS_DIR, f"{prefix}{slug}.desktop")
+        if os.path.exists(p):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+
+
+def unmount_path(mnt):
+    if run_cmd(["mountpoint", "-q", mnt], timeout=5)[0] != 0:
+        return
+    cmd = ["fusermount3", "-u", mnt] if shutil.which("fusermount3") else ["fusermount", "-u", mnt]
+    if run_cmd(cmd, timeout=10)[0] != 0:
+        run_cmd(["umount", "-l", mnt], timeout=10)
+
+
+def apply_account_transfers(acc, log_cb=None):
+    slug = acc["slug"]
+    remote = acc.get("remote", "")
+    tr = acc.get("transfers", {})
+
+    if tr.get("web_shortcuts", False):
+        create_google_web_shortcuts(acc)
+        if log_cb:
+            log_cb("Raccourcis Gmail / Google Docs / Agenda créés.")
+    else:
+        remove_google_web_shortcuts(slug)
+
+    if tr.get("drive_mount", False) and remote:
+        run_cmd(["/usr/local/bin/nacre-google-automount"], timeout=25)
+        if log_cb:
+            log_cb(f"Google Drive monté dans ~/Google-Drive/{slug}.")
+    elif remote:
+        unmount_path(os.path.join(GDRIVE_ROOT, slug))
+
+    if tr.get("local_docs", False) and remote:
+        dest = os.path.expanduser(f"~/Documents/Import-Google-{slug}")
+        os.makedirs(dest, exist_ok=True)
+        if log_cb:
+            log_cb(f"Import des documents Drive vers {dest} en cours...")
+        rc, _, err = run_cmd([
+            "rclone", "copy", f"{remote}:", dest,
+            "--max-size", "50M",
+            "--transfers", "2",
+            "--drive-export-formats", "docx,xlsx,pdf",
+        ], timeout=180)
+        if log_cb:
+            log_cb("Import local terminé." if rc == 0 else f"Import partiel : {err}")
+
+    if tr.get("chrome_sync", False):
+        subprocess.Popen([
+            "/usr/local/bin/nacre-chrome",
+            f"--profile-directory=Nacre-{slug}",
+            "https://accounts.google.com/ServiceLogin?continue=https://myaccount.google.com/",
+        ])
+        if log_cb:
+            log_cb("Profil Google Chrome ouvert pour synchroniser favoris, mots de passe et historique.")
+
+
+class NacreGoogleApp(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Comptes Google & Transfert — Nacre OS")
+        self.set_default_size(820, 580)
+        self.set_position(Gtk.WindowPosition.CENTER)
+
+        self.data = load_accounts_data()
+        self._load_css()
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.get_style_context().add_class("nacre-bg")
+        root.set_margin_top(18)
+        root.set_margin_bottom(18)
+        root.set_margin_start(22)
+        root.set_margin_end(22)
+        self.add(root)
+
+        title = Gtk.Label(label="Comptes Google & Choix de Transfert", xalign=0)
+        title.get_style_context().add_class("nacre-title")
+        root.pack_start(title, False, False, 0)
+
+        sub = Gtk.Label(
+            label="Connectez un ou plusieurs comptes Google et sélectionnez exactement ce que vous souhaitez transférer sur Nacre OS.",
+            xalign=0,
+        )
+        sub.get_style_context().add_class("nacre-subtitle")
+        sub.set_line_wrap(True)
+        root.pack_start(sub, False, False, 0)
+
+        # Carte 1 : Liste des comptes connectés
+        c_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        c_list.get_style_context().add_class("nacre-card")
+
+        top_r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        lbl_c = Gtk.Label(label="Comptes Google enregistrés", xalign=0)
+        lbl_c.get_style_context().add_class("nacre-section")
+        top_r.pack_start(lbl_c, True, True, 0)
+
+        self.chk_startup = Gtk.CheckButton(label="Choisir mon compte Google au démarrage de l'OS")
+        self.chk_startup.set_active(bool(self.data.get("ask_at_startup", True)))
+        self.chk_startup.connect("toggled", self._on_toggle_startup)
+        top_r.pack_end(self.chk_startup, False, False, 0)
+        c_list.pack_start(top_r, False, False, 0)
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_min_content_height(130)
+        self.listbox = Gtk.ListBox()
+        self.listbox.connect("row-selected", self._on_select_row)
+        sc.add(self.listbox)
+        c_list.pack_start(sc, True, True, 0)
+
+        # Ajout d'un nouveau compte
+        add_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.entry_label = Gtk.Entry()
+        self.entry_label.set_placeholder_text("Nom du profil (ex : Principal, Collège, Perso...)")
+        add_row.pack_start(self.entry_label, True, True, 0)
+
+        self.btn_add = Gtk.Button(label="+ Connecter un compte Google")
+        self.btn_add.get_style_context().add_class("nacre-primary")
+        self.btn_add.connect("clicked", self._on_add_account)
+        add_row.pack_end(self.btn_add, False, False, 0)
+        c_list.pack_start(add_row, False, False, 0)
+        root.pack_start(c_list, False, False, 0)
+
+        # Carte 2 : Choix de ce qu'on transfère pour le compte sélectionné
+        c_tr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        c_tr.get_style_context().add_class("nacre-card")
+
+        lbl_t = Gtk.Label(label="Éléments à transférer / synchroniser pour ce compte", xalign=0)
+        lbl_t.get_style_context().add_class("nacre-section")
+        c_tr.pack_start(lbl_t, False, False, 0)
+
+        self.chk_chrome = Gtk.CheckButton(label="Google Chrome : favoris, mots de passe, historique et extensions (profil dédié)")
+        self.chk_drive = Gtk.CheckButton(label="Google Drive : accès direct dans Fichiers (~/Google-Drive, cache RAM 16 Go)")
+        self.chk_docs = Gtk.CheckButton(label="Documents hors ligne : copier les fichiers Drive (< 50 Mo) vers ~/Documents")
+        self.chk_web = Gtk.CheckButton(label="Applications Web : créer les raccourcis Gmail, Google Docs et Agenda")
+
+        for cb in (self.chk_chrome, self.chk_drive, self.chk_docs, self.chk_web):
+            cb.set_active(cb is not self.chk_docs)
+            c_tr.pack_start(cb, False, False, 0)
+
+        act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.btn_apply = Gtk.Button(label="Appliquer & Transférer ce compte")
+        self.btn_apply.get_style_context().add_class("nacre-primary")
+        self.btn_apply.connect("clicked", self._on_apply_selected)
+
+        self.btn_open_chrome = Gtk.Button(label="Ouvrir Chrome avec ce compte")
+        self.btn_open_chrome.get_style_context().add_class("nacre-secondary")
+        self.btn_open_chrome.connect("clicked", self._on_open_chrome)
+
+        self.btn_remove = Gtk.Button(label="Supprimer")
+        self.btn_remove.get_style_context().add_class("nacre-danger")
+        self.btn_remove.connect("clicked", self._on_remove_account)
+
+        act_row.pack_start(self.btn_apply, False, False, 0)
+        act_row.pack_start(self.btn_open_chrome, False, False, 0)
+        act_row.pack_end(self.btn_remove, False, False, 0)
+        c_tr.pack_start(act_row, False, False, 4)
+
+        self.status_lbl = Gtk.Label(label="Prêt.", xalign=0)
+        self.status_lbl.get_style_context().add_class("nacre-subtitle")
+        self.status_lbl.set_line_wrap(True)
+        c_tr.pack_start(self.status_lbl, False, False, 0)
+
+        root.pack_start(c_tr, True, True, 0)
+
+        self._refresh_list()
+        self.connect("destroy", Gtk.main_quit)
+
+    def _load_css(self):
+        if os.path.exists(CSS_PATH):
+            p = Gtk.CssProvider()
+            p.load_from_path(CSS_PATH)
+            Gtk.StyleContext.add_provider_for_screen(
+                Gdk.Screen.get_default(), p, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+        if os.path.exists(SETTINGS_PATH):
+            try:
+                with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                    if json.load(f).get("theme") == "dark":
+                        self.get_style_context().add_class("dark-mode")
+            except Exception:
+                pass
+
+    def _on_toggle_startup(self, cb):
+        self.data["ask_at_startup"] = cb.get_active()
+        save_accounts_data(self.data)
+
+    def _selected_account(self):
+        row = self.listbox.get_selected_row()
+        if not row or not hasattr(row, "slug"):
+            return None
+        for acc in self.data.get("accounts", []):
+            if acc["slug"] == row.slug:
+                return acc
+        return None
+
+    def _refresh_list(self):
+        for c in self.listbox.get_children():
+            self.listbox.remove(c)
+        accs = self.data.get("accounts", [])
+        if not accs:
+            lbl = Gtk.Label(label="Aucun compte Google connecté. Cliquez sur « + Connecter un compte Google ».")
+            lbl.set_margin_top(14)
+            lbl.set_margin_bottom(14)
+            self.listbox.add(lbl)
+        else:
+            active = self.data.get("active_slug", "")
+            for acc in accs:
+                row = Gtk.ListBoxRow()
+                row.slug = acc["slug"]
+                tag = " ★ Actif" if acc["slug"] == active else ""
+                email = acc.get("email") or "Google Drive connecté"
+                txt = f"{acc.get('label', acc['slug'])} — {email}{tag}"
+                lbl = Gtk.Label(label=txt, xalign=0)
+                lbl.set_margin_top(7)
+                lbl.set_margin_bottom(7)
+                lbl.set_margin_start(10)
+                row.add(lbl)
+                self.listbox.add(row)
+        self.listbox.show_all()
+        if accs:
+            self.listbox.select_row(self.listbox.get_row_at_index(0))
+
+    def _on_select_row(self, _lb, _row):
+        acc = self._selected_account()
+        has = acc is not None
+        self.btn_apply.set_sensitive(has)
+        self.btn_open_chrome.set_sensitive(has)
+        self.btn_remove.set_sensitive(has)
+        if acc:
+            tr = acc.get("transfers", {})
+            self.chk_chrome.set_active(bool(tr.get("chrome_sync", True)))
+            self.chk_drive.set_active(bool(tr.get("drive_mount", True)))
+            self.chk_docs.set_active(bool(tr.get("local_docs", False)))
+            self.chk_web.set_active(bool(tr.get("web_shortcuts", True)))
+
+    def _on_add_account(self, _btn):
+        label = self.entry_label.get_text().strip() or f"Compte {len(self.data['accounts']) + 1}"
+        transfers = {
+            "chrome_sync": self.chk_chrome.get_active(),
+            "drive_mount": self.chk_drive.get_active(),
+            "local_docs": self.chk_docs.get_active(),
+            "web_shortcuts": self.chk_web.get_active(),
+        }
+        self.btn_add.set_sensitive(False)
+        self.status_lbl.set_text("Ouverture de Google Chrome pour la connexion officielle Google...")
+
+        def worker():
+            env = os.environ.copy()
+            env["BROWSER"] = "/usr/local/bin/nacre-chrome"
+            try:
+                proc = subprocess.run(
+                    ["rclone", "authorize", "drive"],
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    env=env,
+                    check=False,
+                )
+                combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                token_str, token_obj = extract_oauth_token_json(combined)
+                if proc.returncode != 0 or not token_str or not token_obj:
+                    GLib.idle_add(self._finish_add, False, "Connexion Google annulée ou expirée. Vérifiez votre accès Internet.")
+                    return
+
+                email, name = query_google_userinfo(token_obj["access_token"])
+                base_slug = slugify(email.split("@")[0] if email else label)
+                existing = {a["slug"] for a in self.data["accounts"]}
+                slug = base_slug
+                n = 2
+                while slug in existing:
+                    slug = f"{base_slug}-{n}"
+                    n += 1
+
+                remote = f"gdrive-{slug}"
+                os.makedirs(RCLONE_DIR, exist_ok=True)
+                cp = configparser.RawConfigParser()
+                if os.path.exists(RCLONE_CONF):
+                    cp.read(RCLONE_CONF, encoding="utf-8")
+                cp[remote] = {
+                    "type": "drive",
+                    "scope": "drive",
+                    "token": token_str,
+                }
+                with open(RCLONE_CONF, "w", encoding="utf-8") as f:
+                    cp.write(f)
+                os.chmod(RCLONE_CONF, 0o600)
+
+                acc = {
+                    "slug": slug,
+                    "label": label,
+                    "email": email or name or label,
+                    "remote": remote,
+                    "transfers": transfers,
+                }
+                self.data["accounts"].append(acc)
+                self.data["active_slug"] = slug
+                save_accounts_data(self.data)
+
+                apply_account_transfers(acc, log_cb=lambda m: GLib.idle_add(self.status_lbl.set_text, m))
+                GLib.idle_add(self._finish_add, True, f"Compte Google « {acc['email']} » connecté et configuré.")
+            except Exception as exc:
+                GLib.idle_add(self._finish_add, False, f"Erreur Google : {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_add(self, ok, msg):
+        self.btn_add.set_sensitive(True)
+        if ok:
+            self.entry_label.set_text("")
+        self._refresh_list()
+        self.status_lbl.set_text(msg)
+
+    def _on_apply_selected(self, _btn):
+        acc = self._selected_account()
+        if not acc:
+            return
+        acc["transfers"] = {
+            "chrome_sync": self.chk_chrome.get_active(),
+            "drive_mount": self.chk_drive.get_active(),
+            "local_docs": self.chk_docs.get_active(),
+            "web_shortcuts": self.chk_web.get_active(),
+        }
+        self.data["active_slug"] = acc["slug"]
+        save_accounts_data(self.data)
+        self.btn_apply.set_sensitive(False)
+        self.status_lbl.set_text("Application des choix de transfert...")
+
+        def worker():
+            apply_account_transfers(acc, log_cb=lambda m: GLib.idle_add(self.status_lbl.set_text, m))
+            GLib.idle_add(self._refresh_list)
+            GLib.idle_add(self.btn_apply.set_sensitive, True)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_open_chrome(self, _btn):
+        acc = self._selected_account()
+        if not acc:
+            return
+        self.data["active_slug"] = acc["slug"]
+        save_accounts_data(self.data)
+        subprocess.Popen(["/usr/local/bin/nacre-chrome", f"--profile-directory=Nacre-{acc['slug']}"])
+        self._refresh_list()
+
+    def _on_remove_account(self, _btn):
+        acc = self._selected_account()
+        if not acc:
+            return
+        slug = acc["slug"]
+        remote = acc.get("remote", "")
+        unmount_path(os.path.join(GDRIVE_ROOT, slug))
+        remove_google_web_shortcuts(slug)
+        if remote and os.path.exists(RCLONE_CONF):
+            cp = configparser.RawConfigParser()
+            cp.read(RCLONE_CONF, encoding="utf-8")
+            if cp.has_section(remote):
+                cp.remove_section(remote)
+                with open(RCLONE_CONF, "w", encoding="utf-8") as f:
+                    cp.write(f)
+                os.chmod(RCLONE_CONF, 0o600)
+        self.data["accounts"] = [a for a in self.data["accounts"] if a["slug"] != slug]
+        if self.data.get("active_slug") == slug:
+            self.data["active_slug"] = self.data["accounts"][0]["slug"] if self.data["accounts"] else ""
+        save_accounts_data(self.data)
+        self._refresh_list()
+        self.status_lbl.set_text("Compte Google supprimé de cet appareil.")
+
+
+if __name__ == "__main__":
+    app = NacreGoogleApp()
+    app.show_all()
+    Gtk.main()

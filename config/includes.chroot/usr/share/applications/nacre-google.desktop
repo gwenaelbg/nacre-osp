@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Comptes Google & Transfert
+Comment=Choisir vos comptes Google et les éléments synchronisés
+Exec=/usr/local/bin/nacre-google
+Icon=nacre-google
+Terminal=false
+Type=Application
+Categories=Network;Settings;Office;

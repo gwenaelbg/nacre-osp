@@ -1,0 +1,148 @@
+# Noyau Linux 64 bits & Live Boot hybride BIOS/UEFI
+linux-image-amd64
+live-boot
+live-config
+live-config-systemd
+systemd-sysv
+libpam-systemd
+dbus-user-session
+
+# Pilotes matériels HP ProBook 6570b (Intel Core 2e/3e gen, HD 4000, Wi-Fi, Ethernet, Touchpad)
+intel-microcode
+firmware-linux-free
+firmware-iwlwifi
+firmware-brcm80211
+firmware-atheros
+firmware-realtek
+xorg
+xserver-xorg-video-intel
+xserver-xorg-video-vesa
+xserver-xorg-video-fbdev
+xserver-xorg-input-libinput
+libgl1-mesa-dri
+mesa-va-drivers
+x11-xserver-utils
+x11-utils
+dbus-x11
+polkitd
+lxpolkit
+upower
+udisks2
+acpi
+lm-sensors
+pciutils
+usbutils
+
+# Bureau minimaliste léger (XFCE épuré + Dock Plank + Thème moderne)
+lightdm
+lightdm-gtk-greeter
+xfce4-session
+xfce4-panel
+xfwm4
+xfdesktop4
+xfce4-settings
+xfce4-notifyd
+xfce4-power-manager
+thunar
+thunar-volman
+gvfs
+gvfs-backends
+gvfs-fuse
+plank
+arc-theme
+papirus-icon-theme
+fonts-liberation
+fonts-dejavu-core
+fonts-noto-core
+xdg-utils
+xdg-user-dirs
+
+# Suite bureautique uniquement (aucun jeu, aucun média lourd)
+mousepad
+libreoffice-writer
+libreoffice-calc
+libreoffice-l10n-fr
+libreoffice-gtk3
+
+# Optimisation énergétique & gestion RAM 16 Go
+tlp
+powertop
+zram-tools
+rfkill
+
+# Réseau, Wi-Fi & Protection Wi-Fi Public (DNS chiffré DoT + WireGuard)
+network-manager
+network-manager-gnome
+systemd-resolved
+wireguard-tools
+wpasupplicant
+iproute2
+iputils-ping
+dnsutils
+
+# Antivirus & Sécurité multicouche (Nacre Shield)
+clamav
+clamav-daemon
+clamav-freshclam
+ufw
+apparmor
+apparmor-utils
+firejail
+inotify-tools
+libnotify-bin
+
+# Stockage, échange USB & installation disque (FAT32, exFAT, NTFS, UEFI)
+dosfstools
+exfatprogs
+ntfs-3g
+parted
+efibootmgr
+
+# Connexion Cloud Microsoft OneDrive (montage natif + cache en RAM 16 Go)
+rclone
+fuse3
+
+# Mises à jour BIOS / UEFI / Microprogrammes (LVFS) & lecture matérielle
+fwupd
+dmidecode
+
+# Audio léger (mise en veille HDA automatique via TLP)
+pipewire-audio
+wireplumber
+
+# Interface Python3 GTK3 pour OOBE, Antivirus, OneDrive, Mises à jour, Réglages & Notes
+python3
+python3-gi
+gir1.2-gtk-3.0
+gir1.2-notify-0.7
+
+# Utilitaires système, localisation FR & installateur disque optionnel
+sudo
+curl
+ca-certificates
+gnupg
+locales
+keyboard-configuration
+console-setup
+calamares
+calamares-settings-debian
+
+# Liaison PC Windows 10 (Partage SMB, découverte réseau local et Bureau à distance RDP)
+smbclient
+cifs-utils
+samba-common-bin
+avahi-daemon
+avahi-utils
+freerdp2-x11
+
+# Finition matérielle ProBook 6570b, confort bureau et utilitaires légers
+thermald
+brightnessctl
+light-locker
+dconf-cli
+xfce4-screenshooter
+atril
+xarchiver
+thunar-archive-plugin
+zip
+unzip

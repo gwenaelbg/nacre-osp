@@ -1,0 +1,71 @@
+#!/bin/bash
+set -euo pipefail
+
+DEV="${1:-}"
+[ -z "$DEV" ] && exit 0
+
+CONF_FILE="/etc/nacre-shield.conf"
+if [ -f "$CONF_FILE" ] && grep -q '^USB_GUARD=off' "$CONF_FILE"; then
+    exit 0
+fi
+
+LOG_FILE="/var/log/nacre/shield.log"
+mkdir -p /var/log/nacre
+
+MOUNT_POINT=""
+for _ in 1 2 3 4 5 6 7 8; do
+    MOUNT_POINT="$(lsblk -no MOUNTPOINT "/dev/$DEV" 2>/dev/null | head -n 1 || true)"
+    [ -n "$MOUNT_POINT" ] && break
+    sleep 1
+done
+
+[ -z "$MOUNT_POINT" ] && exit 0
+
+# Détecte dynamiquement l'utilisateur de session graphique actif (fonctionne même après installation Calamares)
+TARGET_USER="nacre"
+TARGET_UID=""
+for bus in /run/user/*/bus; do
+    [ -S "$bus" ] || continue
+    uid="$(basename "$(dirname "$bus")")"
+    if [ "$uid" -ge 1000 ] 2>/dev/null; then
+        u="$(id -nu "$uid" 2>/dev/null || true)"
+        if [ -n "$u" ]; then
+            TARGET_USER="$u"
+            TARGET_UID="$uid"
+            break
+        fi
+    fi
+done
+
+TARGET_HOME="$(getent passwd "$TARGET_USER" 2>/dev/null | cut -d: -f6 || echo "/root")"
+QUAR_DIR="${TARGET_HOME}/.nacre_quarantine"
+mkdir -p "$QUAR_DIR"
+chown "${TARGET_USER}:${TARGET_USER}" "$QUAR_DIR" 2>/dev/null || true
+chmod 700 "$QUAR_DIR"
+
+notify_user() {
+    local title="$1"
+    local body="$2"
+    local urgency="$3"
+    [ -n "$TARGET_UID" ] || return 0
+    sudo -u "$TARGET_USER" DISPLAY=:0 DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${TARGET_UID}/bus" \
+        notify-send -u "$urgency" -i nacre-security "$title" "$body" 2>/dev/null || true
+}
+
+TIMESTAMP="$(date '+%Y-%m-%d %H:%M:%S')"
+notify_user "Nacre Shield — Analyse USB" "Vérification de sécurité sur $MOUNT_POINT..." "low"
+
+if systemctl is-active --quiet clamav-daemon 2>/dev/null; then
+    SCANNER=(clamdscan --fdpass --no-summary --infected --move="$QUAR_DIR")
+else
+    SCANNER=(clamscan -r --no-summary --infected --max-filesize=50M --max-scansize=150M --move="$QUAR_DIR")
+fi
+
+OUTPUT="$("${SCANNER[@]}" "$MOUNT_POINT" 2>&1 || true)"
+if echo "$OUTPUT" | grep -q "FOUND"; then
+    echo "[$TIMESTAMP] [MENACE USB] $MOUNT_POINT -> $OUTPUT" >> "$LOG_FILE"
+    notify_user "Nacre Shield — Menace bloquée !" "Un fichier malveillant sur la clé USB a été isolé en quarantaine." "critical"
+else
+    echo "[$TIMESTAMP] [PROPRE USB] $MOUNT_POINT analysé sans menace." >> "$LOG_FILE"
+    notify_user "Nacre Shield — Clé USB saine" "Aucune menace détectée sur $MOUNT_POINT." "normal"
+fi

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Assistant de configuration Nacre OS
+Comment=Configurer le système comme au premier démarrage
+Exec=/usr/local/bin/nacre-oobe --force
+Icon=nacre-logo
+Terminal=false
+Type=Application
+Categories=Settings;System;

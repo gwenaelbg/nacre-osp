@@ -1,0 +1,16 @@
+{
+  "DefaultBrowserSettingEnabled": true,
+  "MetricsReportingEnabled": false,
+  "SafeBrowsingProtectionLevel": 2,
+  "DnsOverHttpsMode": "automatic",
+  "HttpsUpgradesEnabled": true,
+  "PasswordManagerEnabled": true,
+  "HighEfficiencyModeEnabled": true,
+  "BatterySaverModeAvailability": 2,
+  "BackgroundModeEnabled": false,
+  "HardwareAccelerationModeEnabled": true,
+  "BookmarkBarEnabled": false,
+  "HomepageIsNewTabPage": true,
+  "RestoreOnStartup": 5,
+  "TranslateEnabled": true
+}

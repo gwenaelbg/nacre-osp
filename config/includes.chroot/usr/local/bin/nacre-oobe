@@ -1,0 +1,707 @@
+#!/usr/bin/env python3
+"""
+Nacre OS — Assistant de première configuration (OOBE)
+Inspiré de Windows 11 et macOS : configure de manière persistante la langue,
+le clavier, le Wi-Fi, le thème, le profil énergétique HP ProBook 6570b,
+le bouclier antivirus Nacre Shield et la sécurité du compte.
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+CONF_DIR = os.path.expanduser("~/.config/nacre")
+DONE_FLAG = os.path.join(CONF_DIR, "oobe_done")
+SETTINGS_PATH = os.path.join(CONF_DIR, "settings.json")
+CSS_PATH = os.path.join(CONF_DIR, "theme.css")
+
+
+def run_cmd(cmd, timeout=15, input_text=None):
+    try:
+        res = subprocess.run(cmd, input=input_text, capture_output=True, text=True, timeout=timeout, check=False)
+        return res.returncode, res.stdout.strip(), res.stderr.strip()
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+class NacreOOBE(Gtk.Window):
+    def __init__(self, force_mode=False):
+        super().__init__(title="Bienvenue sur Nacre OS")
+        self.force_mode = force_mode
+        self.set_default_size(840, 610)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_resizable(False)
+        self.set_decorated(True)
+
+        self.settings = self._load_settings()
+        self._load_css()
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        outer.get_style_context().add_class("nacre-bg")
+        self.add(outer)
+
+        header = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        header.set_margin_top(22)
+        header.set_margin_start(32)
+        header.set_margin_end(32)
+        header.set_margin_bottom(12)
+
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.step_label = Gtk.Label(label="Étape 1 sur 7")
+        self.step_label.get_style_context().add_class("nacre-subtitle")
+        self.step_label.set_halign(Gtk.Align.START)
+        top_row.pack_start(self.step_label, True, True, 0)
+
+        brand = Gtk.Label(label="Nacre OS 1.6 · Édition Bureautique")
+        brand.get_style_context().add_class("nacre-subtitle")
+        top_row.pack_end(brand, False, False, 0)
+        header.pack_start(top_row, False, False, 0)
+
+        self.progress = Gtk.ProgressBar()
+        self.progress.set_fraction(1.0 / 7.0)
+        header.pack_start(self.progress, False, False, 0)
+        outer.pack_start(header, False, False, 0)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        self.stack.set_transition_duration(220)
+        self.stack.set_margin_start(32)
+        self.stack.set_margin_end(32)
+        self.stack.set_margin_top(8)
+        self.stack.set_margin_bottom(12)
+
+        self.pages = [
+            ("welcome", self._build_page_welcome()),
+            ("network", self._build_page_network()),
+            ("google", self._build_page_google()),
+            ("personal", self._build_page_personal()),
+            ("power", self._build_page_power()),
+            ("security", self._build_page_security()),
+            ("finish", self._build_page_finish()),
+        ]
+        for name, widget in self.pages:
+            self.stack.add_named(widget, name)
+
+        outer.pack_start(self.stack, True, True, 0)
+
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        footer.set_margin_start(32)
+        footer.set_margin_end(32)
+        footer.set_margin_bottom(22)
+        footer.set_margin_top(6)
+
+        self.btn_back = Gtk.Button(label="Précédent")
+        self.btn_back.get_style_context().add_class("nacre-secondary")
+        self.btn_back.connect("clicked", self._on_back)
+        self.btn_back.set_sensitive(False)
+        footer.pack_start(self.btn_back, False, False, 0)
+
+        self.status_lbl = Gtk.Label(label="")
+        self.status_lbl.get_style_context().add_class("nacre-subtitle")
+        footer.pack_start(self.status_lbl, True, True, 0)
+
+        self.btn_next = Gtk.Button(label="Continuer")
+        self.btn_next.get_style_context().add_class("nacre-primary")
+        self.btn_next.connect("clicked", self._on_next)
+        footer.pack_end(self.btn_next, False, False, 0)
+
+        outer.pack_end(footer, False, False, 0)
+
+        self.current_idx = 0
+        self._apply_live_theme(self.settings.get("theme", "light"))
+        self.connect("destroy", Gtk.main_quit)
+
+    def _load_settings(self):
+        defaults = {
+            "theme": "light",
+            "keyboard": "fr",
+            "timezone": "Europe/Paris",
+            "power_profile": "eco",
+            "screen_timeout_min": 5,
+            "realtime_shield": True,
+            "usb_guard": True,
+            "firewall": True,
+            "clamd_ram_mode": False,
+            "hostname": "nacre-os",
+            "public_wifi_auto": True,
+            "google_chrome_sync": True,
+            "google_drive_mount": True,
+            "google_local_docs": False,
+            "google_web_shortcuts": True,
+            "google_ask_startup": True,
+        }
+        if os.path.exists(SETTINGS_PATH):
+            try:
+                with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                    defaults.update(json.load(f))
+            except Exception:
+                pass
+        return defaults
+
+    def _load_css(self):
+        if os.path.exists(CSS_PATH):
+            provider = Gtk.CssProvider()
+            provider.load_from_path(CSS_PATH)
+            Gtk.StyleContext.add_provider_for_screen(
+                Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+    def _apply_live_theme(self, mode):
+        ctx = self.get_style_context()
+        if mode == "dark":
+            ctx.add_class("dark-mode")
+        else:
+            ctx.remove_class("dark-mode")
+
+    def _make_card(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.get_style_context().add_class("nacre-card")
+        return box
+
+    def _build_page_welcome(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+
+        title = Gtk.Label(label="Bienvenue sur Nacre OS")
+        title.get_style_context().add_class("nacre-title")
+        title.set_halign(Gtk.Align.START)
+        page.pack_start(title, False, False, 0)
+
+        sub = Gtk.Label(
+            label="Prenons une minute pour configurer votre système bureautique optimisé pour HP ProBook 6570b.\n"
+                  "Tous vos choix seront enregistrés et appliqués à chaque démarrage."
+        )
+        sub.get_style_context().add_class("nacre-subtitle")
+        sub.set_halign(Gtk.Align.START)
+        sub.set_line_wrap(True)
+        page.pack_start(sub, False, False, 0)
+
+        card = self._make_card()
+        grid = Gtk.Grid(column_spacing=18, row_spacing=14)
+
+        lbl_kb = Gtk.Label(label="Disposition du clavier")
+        lbl_kb.set_halign(Gtk.Align.START)
+        self.combo_kb = Gtk.ComboBoxText()
+        self.combo_kb.append("fr", "Français (AZERTY complet)")
+        self.combo_kb.append("be", "Français (Belgique AZERTY)")
+        self.combo_kb.append("ch", "Français (Suisse QWERTZ)")
+        self.combo_kb.append("us", "Anglais (QWERTY)")
+        self.combo_kb.set_active_id(self.settings.get("keyboard", "fr"))
+        self.combo_kb.connect("changed", self._on_kb_preview)
+        grid.attach(lbl_kb, 0, 0, 1, 1)
+        grid.attach(self.combo_kb, 1, 0, 1, 1)
+
+        lbl_tz = Gtk.Label(label="Fuseau horaire")
+        lbl_tz.set_halign(Gtk.Align.START)
+        self.combo_tz = Gtk.ComboBoxText()
+        for tz in ["Europe/Paris", "Europe/Brussels", "Europe/Zurich", "America/Toronto", "UTC"]:
+            self.combo_tz.append(tz, tz)
+        self.combo_tz.set_active_id(self.settings.get("timezone", "Europe/Paris"))
+        grid.attach(lbl_tz, 0, 1, 1, 1)
+        grid.attach(self.combo_tz, 1, 1, 1, 1)
+
+        lbl_test = Gtk.Label(label="Zone de test clavier")
+        lbl_test.set_halign(Gtk.Align.START)
+        test_entry = Gtk.Entry()
+        test_entry.set_placeholder_text("Tapez ici pour tester é, è, ç, à, @, €...")
+        grid.attach(lbl_test, 0, 2, 1, 1)
+        grid.attach(test_entry, 1, 2, 1, 1)
+
+        card.pack_start(grid, False, False, 0)
+        page.pack_start(card, False, False, 0)
+        return page
+
+    def _on_kb_preview(self, combo):
+        layout = combo.get_active_id() or "fr"
+        run_cmd(["setxkbmap", layout])
+
+    def _build_page_network(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+        title = Gtk.Label(label="Connexion Wi-Fi et Internet")
+        title.get_style_context().add_class("nacre-title")
+        title.set_halign(Gtk.Align.START)
+        page.pack_start(title, False, False, 0)
+
+        sub = Gtk.Label(
+            label="Connectez-vous pour activer Google Chrome et mettre à jour la base antivirale.\n"
+                  "Vous pouvez aussi continuer hors ligne pour économiser la batterie."
+        )
+        sub.get_style_context().add_class("nacre-subtitle")
+        sub.set_halign(Gtk.Align.START)
+        page.pack_start(sub, False, False, 0)
+
+        card = self._make_card()
+
+        top_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.wifi_status = Gtk.Label(label="Cliquez sur « Rechercher » pour afficher les réseaux Wi-Fi.")
+        self.wifi_status.set_halign(Gtk.Align.START)
+        top_bar.pack_start(self.wifi_status, True, True, 0)
+
+        btn_scan = Gtk.Button(label="Rechercher")
+        btn_scan.get_style_context().add_class("nacre-secondary")
+        btn_scan.connect("clicked", self._scan_wifi)
+        top_bar.pack_end(btn_scan, False, False, 0)
+        card.pack_start(top_bar, False, False, 0)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_min_content_height(155)
+        self.wifi_list = Gtk.ListBox()
+        scroll.add(self.wifi_list)
+        card.pack_start(scroll, True, True, 0)
+
+        pw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.wifi_pw = Gtk.Entry()
+        self.wifi_pw.set_visibility(False)
+        self.wifi_pw.set_placeholder_text("Mot de passe Wi-Fi (WPA2/WPA3)")
+        pw_row.pack_start(self.wifi_pw, True, True, 0)
+
+        btn_conn = Gtk.Button(label="Se connecter")
+        btn_conn.get_style_context().add_class("nacre-primary")
+        btn_conn.connect("clicked", self._connect_wifi)
+        pw_row.pack_end(btn_conn, False, False, 0)
+        card.pack_start(pw_row, False, False, 0)
+
+        page.pack_start(card, True, True, 0)
+        return page
+
+    def _scan_wifi(self, _btn=None):
+        self.wifi_status.set_text("Recherche des réseaux Wi-Fi en cours...")
+
+        def worker():
+            rc, out, _ = run_cmd(["nmcli", "-t", "-f", "SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "yes"], timeout=12)
+            nets = []
+            seen = set()
+            if rc == 0:
+                for line in out.splitlines():
+                    parts = line.rsplit(":", 2)
+                    if len(parts) == 3:
+                        ssid_clean = parts[0].replace("\\:", ":")
+                        if ssid_clean and ssid_clean not in seen:
+                            seen.add(ssid_clean)
+                            nets.append((ssid_clean, parts[1], parts[2] or "Ouvert"))
+            GLib.idle_add(self._populate_wifi, nets)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _populate_wifi(self, nets):
+        for child in self.wifi_list.get_children():
+            self.wifi_list.remove(child)
+        if not nets:
+            self.wifi_status.set_text("Aucun réseau Wi-Fi détecté (ou connexion Ethernet active).")
+            return
+        self.wifi_status.set_text(f"{len(nets)} réseau(x) Wi-Fi détecté(s).")
+        for ssid, sig, sec in nets:
+            row = Gtk.ListBoxRow()
+            row.ssid = ssid
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            box.set_margin_top(6)
+            box.set_margin_bottom(6)
+            box.set_margin_start(10)
+            box.set_margin_end(10)
+            box.pack_start(Gtk.Label(label=ssid, xalign=0), True, True, 0)
+            box.pack_end(Gtk.Label(label=f"{sig}% · {sec}"), False, False, 0)
+            row.add(box)
+            self.wifi_list.add(row)
+        self.wifi_list.show_all()
+
+    def _connect_wifi(self, _btn):
+        row = self.wifi_list.get_selected_row()
+        if not row or not hasattr(row, "ssid"):
+            self.wifi_status.set_text("Sélectionnez d'abord un réseau dans la liste.")
+            return
+        ssid = row.ssid
+        pw = self.wifi_pw.get_text()
+        self.wifi_status.set_text(f"Connexion à « {ssid} »...")
+
+        def worker():
+            cmd = ["nmcli", "dev", "wifi", "connect", ssid]
+            if pw:
+                cmd += ["password", pw]
+            rc, _, err = run_cmd(cmd, timeout=20)
+            msg = f"Connecté à « {ssid} »." if rc == 0 else f"Échec de connexion : {err}"
+            GLib.idle_add(self.wifi_status.set_text, msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _build_page_google(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        title = Gtk.Label(label="Comptes Google & Choix de Transfert")
+        title.get_style_context().add_class("nacre-title")
+        title.set_halign(Gtk.Align.START)
+        page.pack_start(title, False, False, 0)
+
+        sub = Gtk.Label(
+            label="Choisissez vos comptes Google dès le lancement de l'OS et cochez précisément ce que vous voulez transférer.\n"
+                  "Vous pouvez aussi relier votre PC Windows 10 HP Pavilion ou passer cette étape."
+        )
+        sub.get_style_context().add_class("nacre-subtitle")
+        sub.set_halign(Gtk.Align.START)
+        sub.set_line_wrap(True)
+        page.pack_start(sub, False, False, 0)
+
+        card = self._make_card()
+
+        top_r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.lbl_google_oobe = Gtk.Label(label="Aucun compte Google connecté pour le moment.", xalign=0)
+        top_r.pack_start(self.lbl_google_oobe, True, True, 0)
+
+        btn_g = Gtk.Button(label="Ajouter / Gérer mes comptes Google...")
+        btn_g.get_style_context().add_class("nacre-primary")
+        btn_g.connect("clicked", self._on_open_google_mgr)
+        top_r.pack_end(btn_g, False, False, 0)
+        card.pack_start(top_r, False, False, 0)
+
+        self.chk_g_chrome = Gtk.CheckButton(label="Transférer Chrome (favoris, mots de passe, historique et extensions)")
+        self.chk_g_chrome.set_active(bool(self.settings.get("google_chrome_sync", True)))
+        card.pack_start(self.chk_g_chrome, False, False, 0)
+
+        self.chk_g_drive = Gtk.CheckButton(label="Monter Google Drive dans Fichiers (~/Google-Drive, cache en RAM 16 Go)")
+        self.chk_g_drive.set_active(bool(self.settings.get("google_drive_mount", True)))
+        card.pack_start(self.chk_g_drive, False, False, 0)
+
+        self.chk_g_docs = Gtk.CheckButton(label="Copier mes documents Google Drive en local (~/Documents)")
+        self.chk_g_docs.set_active(bool(self.settings.get("google_local_docs", False)))
+        card.pack_start(self.chk_g_docs, False, False, 0)
+
+        self.chk_g_web = Gtk.CheckButton(label="Créer les raccourcis Gmail, Google Docs et Google Agenda")
+        self.chk_g_web.set_active(bool(self.settings.get("google_web_shortcuts", True)))
+        card.pack_start(self.chk_g_web, False, False, 0)
+
+        self.chk_g_ask = Gtk.CheckButton(label="Me proposer de choisir mon compte Google au lancement si plusieurs comptes sont ajoutés")
+        self.chk_g_ask.set_active(bool(self.settings.get("google_ask_startup", True)))
+        card.pack_start(self.chk_g_ask, False, False, 0)
+
+        win_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        win_row.pack_start(Gtk.Label(label="Importer des fichiers depuis votre PC Windows 10 (HP Pavilion) :", xalign=0), True, True, 0)
+        btn_win = Gtk.Button(label="Connecter mon HP Pavilion...")
+        btn_win.get_style_context().add_class("nacre-secondary")
+        btn_win.connect("clicked", lambda _b: subprocess.Popen(["/usr/local/bin/nacre-winlink"]))
+        win_row.pack_end(btn_win, False, False, 0)
+        card.pack_start(win_row, False, False, 4)
+
+        page.pack_start(card, True, True, 0)
+        return page
+
+    def _on_open_google_mgr(self, _btn):
+        def worker():
+            subprocess.run(["/usr/local/bin/nacre-google"], check=False)
+            GLib.idle_add(self._refresh_google_oobe_status)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_google_oobe_status(self):
+        acc_path = os.path.join(CONF_DIR, "google_accounts.json")
+        if os.path.exists(acc_path):
+            try:
+                with open(acc_path, "r", encoding="utf-8") as f:
+                    accs = json.load(f).get("accounts", [])
+                if accs:
+                    names = ", ".join(a.get("email") or a.get("label", "Compte") for a in accs[:3])
+                    self.lbl_google_oobe.set_text(f"{len(accs)} compte(s) Google prêt(s) : {names}")
+                    return
+            except Exception:
+                pass
+        self.lbl_google_oobe.set_text("Aucun compte Google connecté (vous pourrez en ajouter plus tard).")
+
+    def _build_page_personal(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+        title = Gtk.Label(label="Personnalisation & Compte")
+        title.get_style_context().add_class("nacre-title")
+        title.set_halign(Gtk.Align.START)
+        page.pack_start(title, False, False, 0)
+
+        sub = Gtk.Label(label="Choisissez le nom de votre ordinateur, votre thème visuel et votre mot de passe.")
+        sub.get_style_context().add_class("nacre-subtitle")
+        sub.set_halign(Gtk.Align.START)
+        page.pack_start(sub, False, False, 0)
+
+        card = self._make_card()
+        grid = Gtk.Grid(column_spacing=18, row_spacing=14)
+
+        grid.attach(Gtk.Label(label="Nom de l'appareil", xalign=0), 0, 0, 1, 1)
+        self.entry_host = Gtk.Entry()
+        self.entry_host.set_text(self.settings.get("hostname", "nacre-probook"))
+        grid.attach(self.entry_host, 1, 0, 1, 1)
+
+        grid.attach(Gtk.Label(label="Nouveau mot de passe (optionnel)", xalign=0), 0, 1, 1, 1)
+        self.entry_pass = Gtk.Entry()
+        self.entry_pass.set_visibility(False)
+        self.entry_pass.set_placeholder_text("Laisser vide pour conserver le mot de passe actuel")
+        grid.attach(self.entry_pass, 1, 1, 1, 1)
+
+        grid.attach(Gtk.Label(label="Apparence du bureau", xalign=0), 0, 2, 1, 1)
+        theme_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.rb_light = Gtk.RadioButton.new_with_label_from_widget(None, "Mode Clair Nacre (#F5F5F7)")
+        self.rb_dark = Gtk.RadioButton.new_with_label_from_widget(self.rb_light, "Mode Sombre Éco (#1C1C1E)")
+        if self.settings.get("theme") == "dark":
+            self.rb_dark.set_active(True)
+        else:
+            self.rb_light.set_active(True)
+        self.rb_light.connect("toggled", lambda b: self._apply_live_theme("light") if b.get_active() else None)
+        self.rb_dark.connect("toggled", lambda b: self._apply_live_theme("dark") if b.get_active() else None)
+        theme_box.pack_start(self.rb_light, False, False, 0)
+        theme_box.pack_start(self.rb_dark, False, False, 0)
+        grid.attach(theme_box, 1, 2, 1, 1)
+
+        grid.attach(Gtk.Label(label="Veille écran automatique", xalign=0), 0, 3, 1, 1)
+        self.combo_sleep = Gtk.ComboBoxText()
+        for mins, txt in [("2", "2 minutes (Éco maximal)"), ("5", "5 minutes (Recommandé)"), ("10", "10 minutes"), ("15", "15 minutes")]:
+            self.combo_sleep.append(mins, txt)
+        self.combo_sleep.set_active_id(str(self.settings.get("screen_timeout_min", 5)))
+        grid.attach(self.combo_sleep, 1, 3, 1, 1)
+
+        grid.attach(Gtk.Label(label="Stockage Cloud OneDrive", xalign=0), 0, 4, 1, 1)
+        btn_od = Gtk.Button(label="Connecter mon compte Microsoft OneDrive...")
+        btn_od.get_style_context().add_class("nacre-secondary")
+        btn_od.connect("clicked", lambda _b: subprocess.Popen(["/usr/local/bin/nacre-onedrive"]))
+        grid.attach(btn_od, 1, 4, 1, 1)
+
+        card.pack_start(grid, False, False, 0)
+        page.pack_start(card, False, False, 0)
+        return page
+
+    def _build_page_power(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+        title = Gtk.Label(label="Profil Énergétique — HP ProBook 6570b")
+        title.get_style_context().add_class("nacre-title")
+        title.set_halign(Gtk.Align.START)
+        page.pack_start(title, False, False, 0)
+
+        sub = Gtk.Label(
+            label="Nacre OS exploite vos 16 Go de RAM DDR3 comme cache système et Chrome\n"
+                  "afin de réduire l'activité du disque et la chaleur au minimum."
+        )
+        sub.get_style_context().add_class("nacre-subtitle")
+        sub.set_halign(Gtk.Align.START)
+        page.pack_start(sub, False, False, 0)
+
+        card = self._make_card()
+        self.rb_eco = Gtk.RadioButton.new_with_label_from_widget(
+            None, "Éco Maximal (Recommandé) — Turbo Boost coupé, fréquence basse, Wi-Fi Power Save, silence total"
+        )
+        self.rb_bal = Gtk.RadioButton.new_with_label_from_widget(
+            self.rb_eco, "Équilibré — Turbo coupé, montée fluide jusqu'à 85 % sur charge bureautique"
+        )
+        self.rb_perf = Gtk.RadioButton.new_with_label_from_widget(
+            self.rb_eco, "Performance — Fréquence maximale et Turbo Boost activés"
+        )
+        prof = self.settings.get("power_profile", "eco")
+        if prof == "balanced":
+            self.rb_bal.set_active(True)
+        elif prof == "performance":
+            self.rb_perf.set_active(True)
+        else:
+            self.rb_eco.set_active(True)
+
+        for rb in (self.rb_eco, self.rb_bal, self.rb_perf):
+            card.pack_start(rb, False, False, 4)
+
+        page.pack_start(card, False, False, 0)
+        return page
+
+    def _build_page_security(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+        title = Gtk.Label(label="Bouclier Antivirus & Confidentialité")
+        title.get_style_context().add_class("nacre-title")
+        title.set_halign(Gtk.Align.START)
+        page.pack_start(title, False, False, 0)
+
+        sub = Gtk.Label(label="Choisissez le niveau de protection Nacre Shield (inspiré de Sécurité Windows).")
+        sub.get_style_context().add_class("nacre-subtitle")
+        sub.set_halign(Gtk.Align.START)
+        page.pack_start(sub, False, False, 0)
+
+        card = self._make_card()
+
+        self.chk_rt = Gtk.CheckButton(label="Protection temps réel des téléchargements Chrome (zéro CPU au repos via inotify)")
+        self.chk_rt.set_active(bool(self.settings.get("realtime_shield", True)))
+        card.pack_start(self.chk_rt, False, False, 2)
+
+        self.chk_usb = Gtk.CheckButton(label="Analyse antivirus automatique à chaque insertion de clé USB (USB Guard)")
+        self.chk_usb.set_active(bool(self.settings.get("usb_guard", True)))
+        card.pack_start(self.chk_usb, False, False, 2)
+
+        self.chk_fw = Gtk.CheckButton(label="Pare-feu réseau strict UFW (bloque toutes les connexions entrantes non sollicitées)")
+        self.chk_fw.set_active(bool(self.settings.get("firewall", True)))
+        card.pack_start(self.chk_fw, False, False, 2)
+
+        self.chk_pubwifi = Gtk.CheckButton(label="Protection automatique sur Wi-Fi public (DNS chiffré DoT, MAC aléatoire et mode furtif)")
+        self.chk_pubwifi.set_active(bool(self.settings.get("public_wifi_auto", True)))
+        card.pack_start(self.chk_pubwifi, False, False, 2)
+
+        self.chk_daemon = Gtk.CheckButton(label="Mode Bouclier Rapide en RAM (précharge la base ClamAV dans les 16 Go DDR3 : scans instantanés)")
+        self.chk_daemon.set_active(bool(self.settings.get("clamd_ram_mode", False)))
+        card.pack_start(self.chk_daemon, False, False, 2)
+
+        page.pack_start(card, False, False, 0)
+        return page
+
+    def _build_page_finish(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+        title = Gtk.Label(label="Tout est prêt pour démarrer")
+        title.get_style_context().add_class("nacre-title")
+        title.set_halign(Gtk.Align.START)
+        page.pack_start(title, False, False, 0)
+
+        sub = Gtk.Label(label="Vérifiez vos choix ci-dessous. Vous pourrez les modifier à tout moment dans Réglages & Énergie.")
+        sub.get_style_context().add_class("nacre-subtitle")
+        sub.set_halign(Gtk.Align.START)
+        page.pack_start(sub, False, False, 0)
+
+        card = self._make_card()
+        self.summary_label = Gtk.Label(label="")
+        self.summary_label.set_halign(Gtk.Align.START)
+        self.summary_label.set_line_wrap(True)
+        card.pack_start(self.summary_label, False, False, 0)
+        page.pack_start(card, False, False, 0)
+        return page
+
+    def _collect_choices(self):
+        prof = "eco"
+        if self.rb_bal.get_active():
+            prof = "balanced"
+        elif self.rb_perf.get_active():
+            prof = "performance"
+
+        self.settings.update({
+            "keyboard": self.combo_kb.get_active_id() or "fr",
+            "timezone": self.combo_tz.get_active_id() or "Europe/Paris",
+            "hostname": (self.entry_host.get_text().strip() or "nacre-os"),
+            "theme": "dark" if self.rb_dark.get_active() else "light",
+            "screen_timeout_min": int(self.combo_sleep.get_active_id() or "5"),
+            "power_profile": prof,
+            "realtime_shield": self.chk_rt.get_active(),
+            "usb_guard": self.chk_usb.get_active(),
+            "firewall": self.chk_fw.get_active(),
+            "clamd_ram_mode": self.chk_daemon.get_active(),
+            "public_wifi_auto": self.chk_pubwifi.get_active(),
+            "google_chrome_sync": self.chk_g_chrome.get_active(),
+            "google_drive_mount": self.chk_g_drive.get_active(),
+            "google_local_docs": self.chk_g_docs.get_active(),
+            "google_web_shortcuts": self.chk_g_web.get_active(),
+            "google_ask_startup": self.chk_g_ask.get_active(),
+        })
+        return self.settings
+
+    def _update_summary(self):
+        s = self._collect_choices()
+        prof_fr = {"eco": "Éco Maximal (6570b)", "balanced": "Équilibré", "performance": "Performance"}[s["power_profile"]]
+        lines = [
+            f"• Clavier & Fuseau : {s['keyboard'].upper()} · {s['timezone']}",
+            f"• Appareil & Thème : {s['hostname']} · {'Sombre Éco' if s['theme'] == 'dark' else 'Clair Nacre'}",
+            f"• Veille écran : {s['screen_timeout_min']} minutes",
+            f"• Profil CPU : {prof_fr}",
+            "• Navigateur : Google Chrome (cache en RAM 16 Go)",
+            f"• Antivirus temps réel : {'Activé' if s['realtime_shield'] else 'Désactivé'}",
+            f"• Scan automatique USB : {'Activé' if s['usb_guard'] else 'Désactivé'}",
+            f"• Pare-feu UFW : {'Activé' if s['firewall'] else 'Désactivé'}",
+            f"• Protection Wi-Fi public auto : {'Activée' if s['public_wifi_auto'] else 'Désactivée'}",
+            f"• Transferts Google : Chrome={'Oui' if s['google_chrome_sync'] else 'Non'}, Drive={'Oui' if s['google_drive_mount'] else 'Non'}, Docs locaux={'Oui' if s['google_local_docs'] else 'Non'}",
+        ]
+        self.summary_label.set_text("\n".join(lines))
+
+    def _apply_all_and_exit(self):
+        self.btn_next.set_sensitive(False)
+        self.btn_back.set_sensitive(False)
+        self.status_lbl.set_text("Application de votre configuration Nacre OS...")
+        s = self._collect_choices()
+        new_pass = self.entry_pass.get_text()
+
+        def worker():
+            os.makedirs(CONF_DIR, exist_ok=True)
+            with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+                json.dump(s, f, indent=2, ensure_ascii=False)
+
+            run_cmd(["setxkbmap", s["keyboard"]])
+            run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-oobe-apply", "keyboard", s["keyboard"]])
+            run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-oobe-apply", "timezone", s["timezone"]])
+            run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-oobe-apply", "hostname", s["hostname"]])
+            if new_pass:
+                run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-oobe-apply", "password", os.getenv("USER", "nacre")], input_text=new_pass + "\n")
+
+            run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-powerctl", "set-profile", s["power_profile"]])
+            run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-shield-ctl", "enable-firewall" if s["firewall"] else "disable-firewall"])
+            run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-shield-ctl", "set-usb-guard", "on" if s["usb_guard"] else "off"])
+            run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-shield-ctl", "set-public-wifi-auto", "on" if s["public_wifi_auto"] else "off"])
+            run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-shield-ctl", "enable-daemon" if s["clamd_ram_mode"] else "disable-daemon"])
+            run_cmd(["/usr/local/bin/nacre-theme-apply", s["theme"]])
+
+            secs = str(s["screen_timeout_min"] * 60)
+            run_cmd(["xset", "dpms", secs, secs, secs])
+            run_cmd(["xfconf-query", "-c", "xfce4-power-manager", "-p", "/xfce4-power-manager/dpms-on-battery-sleep", "-n", "-t", "uint", "-s", str(s["screen_timeout_min"])])
+            run_cmd(["xfconf-query", "-c", "xfce4-power-manager", "-p", "/xfce4-power-manager/dpms-on-ac-sleep", "-n", "-t", "uint", "-s", str(s["screen_timeout_min"])])
+
+            acc_path = os.path.join(CONF_DIR, "google_accounts.json")
+            if os.path.exists(acc_path):
+                try:
+                    with open(acc_path, "r", encoding="utf-8") as gf:
+                        gdata = json.load(gf)
+                    gdata["ask_at_startup"] = s["google_ask_startup"]
+                    for acc in gdata.get("accounts", []):
+                        acc["transfers"] = {
+                            "chrome_sync": s["google_chrome_sync"],
+                            "drive_mount": s["google_drive_mount"],
+                            "local_docs": s["google_local_docs"],
+                            "web_shortcuts": s["google_web_shortcuts"],
+                        }
+                    with open(acc_path, "w", encoding="utf-8") as gf:
+                        json.dump(gdata, gf, indent=2, ensure_ascii=False)
+                    os.chmod(acc_path, 0o600)
+                    run_cmd(["/usr/local/bin/nacre-google-automount"], timeout=25)
+                except Exception:
+                    pass
+
+            with open(DONE_FLAG, "w", encoding="utf-8") as f:
+                f.write("done\n")
+
+            GLib.idle_add(Gtk.main_quit)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _switch_step(self, idx):
+        self.current_idx = idx
+        name, _ = self.pages[idx]
+        self.stack.set_visible_child_name(name)
+        self.step_label.set_text(f"Étape {idx + 1} sur {len(self.pages)}")
+        self.progress.set_fraction((idx + 1) / float(len(self.pages)))
+        self.btn_back.set_sensitive(idx > 0)
+        self.btn_next.set_label("Terminer et ouvrir le bureau" if idx == len(self.pages) - 1 else "Continuer")
+        if name == "network":
+            self._scan_wifi()
+        elif name == "google":
+            self._refresh_google_oobe_status()
+        elif name == "finish":
+            self._update_summary()
+
+    def _on_back(self, _btn):
+        if self.current_idx > 0:
+            self._switch_step(self.current_idx - 1)
+
+    def _on_next(self, _btn):
+        if self.current_idx < len(self.pages) - 1:
+            self._switch_step(self.current_idx + 1)
+        else:
+            self._apply_all_and_exit()
+
+
+def main():
+    force = "--force" in sys.argv
+    if not force and os.path.exists(DONE_FLAG):
+        sys.exit(0)
+    win = NacreOOBE(force_mode=force)
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Mises à jour (Système, Pilotes, BIOS)
+Comment=Fiche unique réunissant mises à jour système, pilotes matériels et BIOS
+Exec=/usr/local/bin/nacre-updates
+Icon=nacre-updates
+Terminal=false
+Type=Application
+Categories=System;Settings;

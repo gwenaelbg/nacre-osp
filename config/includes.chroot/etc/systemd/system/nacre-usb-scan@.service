@@ -1,0 +1,9 @@
+[Unit]
+Description=Nacre Shield - Analyse antivirus automatique USB (%I)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+Nice=15
+IOSchedulingClass=idle
+ExecStart=/usr/local/sbin/nacre-usb-scan %I

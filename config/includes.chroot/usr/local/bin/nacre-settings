@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""
+Nacre OS — Panneau Réglages & Énergie (HP ProBook 6570b)
+Wi-Fi + Protection Wi-Fi Public, OneDrive, Mode Clair/Sombre, veille écran,
+profil énergétique CPU et télémétrie CPU/RAM/Batterie.
+"""
+import glob
+import json
+import os
+import subprocess
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+CONF_DIR = os.path.expanduser("~/.config/nacre")
+SETTINGS_PATH = os.path.join(CONF_DIR, "settings.json")
+CSS_PATH = os.path.join(CONF_DIR, "theme.css")
+MOUNT_ONEDRIVE = os.path.expanduser("~/OneDrive")
+
+
+def run_cmd(cmd, timeout=8):
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return res.returncode, res.stdout.strip()
+    except Exception:
+        return 1, ""
+
+
+def read_mem_info():
+    total = avail = 0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    total = int(line.split()[1]) // 1024
+                elif line.startswith("MemAvailable:"):
+                    avail = int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    used = max(0, total - avail)
+    return used, total
+
+
+def read_cpu_freq_mhz():
+    try:
+        with open("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "r", encoding="utf-8") as f:
+            return int(f.read().strip()) // 1000
+    except Exception:
+        return 0
+
+
+def read_cpu_temp_c():
+    for tz in sorted(glob.glob("/sys/class/thermal/thermal_zone*/temp")):
+        try:
+            with open(tz, encoding="utf-8") as fh:
+                val = int(fh.read().strip())
+            if val > 1000:
+                val //= 1000
+            if 10 <= val <= 115:
+                return val
+        except Exception:
+            pass
+    return 0
+
+
+def read_brightness_pct():
+    rc, out = run_cmd(["brightnessctl", "-m"], timeout=4)
+    if rc == 0 and out:
+        parts = out.split(",")
+        if len(parts) >= 4 and parts[3].endswith("%"):
+            try:
+                return int(parts[3].rstrip("%"))
+            except Exception:
+                pass
+    return None
+
+
+def read_battery():
+    for bat in glob.glob("/sys/class/power_supply/BAT*"):
+        try:
+            with open(os.path.join(bat, "capacity"), encoding="utf-8") as f1:
+                cap = f1.read().strip()
+            with open(os.path.join(bat, "status"), encoding="utf-8") as f2:
+                st = f2.read().strip()
+            return f"{cap}% ({st})"
+        except Exception:
+            pass
+    return "Secteur / Non détectée"
+
+
+class NacreSettingsApp(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Réglages & Énergie — Nacre OS")
+        self.set_default_size(760, 720)
+        self.set_position(Gtk.WindowPosition.CENTER)
+
+        self._initializing = True
+        self.settings = self._load_settings()
+        self._load_css()
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.get_style_context().add_class("nacre-bg")
+        root.set_margin_top(18)
+        root.set_margin_bottom(18)
+        root.set_margin_start(24)
+        root.set_margin_end(24)
+        self.add(root)
+
+        title = Gtk.Label(label="Réglages & Énergie", xalign=0)
+        title.get_style_context().add_class("nacre-title")
+        root.pack_start(title, False, False, 0)
+
+        # Carte 1 : Télémétrie
+        c_tel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        c_tel.get_style_context().add_class("nacre-card")
+        lbl_t = Gtk.Label(label="État matériel en direct", xalign=0)
+        lbl_t.get_style_context().add_class("nacre-section")
+        c_tel.pack_start(lbl_t, False, False, 0)
+
+        self.lbl_ram = Gtk.Label(label="", xalign=0)
+        self.lbl_cpu = Gtk.Label(label="", xalign=0)
+        self.lbl_bat = Gtk.Label(label="", xalign=0)
+        c_tel.pack_start(self.lbl_ram, False, False, 0)
+        c_tel.pack_start(self.lbl_cpu, False, False, 0)
+        c_tel.pack_start(self.lbl_bat, False, False, 0)
+        root.pack_start(c_tel, False, False, 0)
+
+        # Carte 2 : Énergie & Réseau (inclut Protection Wi-Fi Public)
+        c_pwr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        c_pwr.get_style_context().add_class("nacre-card")
+
+        row_prof = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        row_prof.pack_start(Gtk.Label(label="Profil CPU (Intel SpeedStep / Turbo)", xalign=0), True, True, 0)
+        self.combo_prof = Gtk.ComboBoxText()
+        self.combo_prof.append("eco", "Éco Maximal (Turbo OFF, 60 % max)")
+        self.combo_prof.append("balanced", "Équilibré (Turbo OFF, 85 % max)")
+        self.combo_prof.append("performance", "Performance (Turbo ON, 100 %)")
+        self.combo_prof.set_active_id(self.settings.get("power_profile", "eco"))
+        self.combo_prof.connect("changed", self._on_profile_changed)
+        row_prof.pack_end(self.combo_prof, False, False, 0)
+        c_pwr.pack_start(row_prof, False, False, 0)
+
+        row_wifi = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        row_wifi.pack_start(Gtk.Label(label="Radio Wi-Fi (coupe-circuit hors ligne)", xalign=0), True, True, 0)
+        self.sw_wifi = Gtk.Switch()
+        _, out_w = run_cmd(["nmcli", "radio", "wifi"])
+        self.sw_wifi.set_active(out_w.lower() == "enabled")
+        self.sw_wifi.connect("state-set", self._on_wifi_toggle)
+        row_wifi.pack_end(self.sw_wifi, False, False, 0)
+        c_pwr.pack_start(row_wifi, False, False, 0)
+
+        row_pub = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        row_pub.pack_start(Gtk.Label(label="Protection Wi-Fi Public (DNS chiffré DoT + MAC aléatoire + Furtif)", xalign=0), True, True, 0)
+        self.sw_pub = Gtk.Switch()
+        self.sw_pub.set_active(bool(self.settings.get("public_wifi_shield", False)))
+        self.sw_pub.connect("state-set", self._on_pubwifi_toggle)
+        row_pub.pack_end(self.sw_pub, False, False, 0)
+        c_pwr.pack_start(row_pub, False, False, 0)
+
+        row_bright = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        row_bright.pack_start(Gtk.Label(label="Luminosité de l'écran (économie batterie)", xalign=0), False, False, 0)
+        self.scale_bright = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 10, 100, 5)
+        self.scale_bright.set_draw_value(True)
+        self.scale_bright.set_value_pos(Gtk.PositionType.RIGHT)
+        cur_b = read_brightness_pct()
+        if cur_b is not None:
+            self.scale_bright.set_value(max(10, min(100, cur_b)))
+            self.scale_bright.connect("value-changed", self._on_brightness_changed)
+        else:
+            self.scale_bright.set_value(70)
+            self.scale_bright.set_sensitive(False)
+        row_bright.pack_end(self.scale_bright, True, True, 0)
+        c_pwr.pack_start(row_bright, False, False, 0)
+
+        row_sleep = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        row_sleep.pack_start(Gtk.Label(label="Mise en veille automatique de l'écran", xalign=0), True, True, 0)
+        self.combo_sleep = Gtk.ComboBoxText()
+        for m in ("2", "5", "10", "15", "30"):
+            self.combo_sleep.append(m, f"{m} minutes")
+        self.combo_sleep.set_active_id(str(self.settings.get("screen_timeout_min", 5)))
+        self.combo_sleep.connect("changed", self._on_sleep_changed)
+        row_sleep.pack_end(self.combo_sleep, False, False, 0)
+        c_pwr.pack_start(row_sleep, False, False, 0)
+
+        root.pack_start(c_pwr, False, False, 0)
+
+        # Carte 3 : Cloud OneDrive, Apparence & Assistant OOBE
+        c_ui = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        c_ui.get_style_context().add_class("nacre-card")
+
+        row_g = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        row_g.pack_start(Gtk.Label(label="Comptes Google & Transfert sélectif", xalign=0), True, True, 0)
+        btn_g = Gtk.Button(label="Gérer les comptes")
+        btn_g.get_style_context().add_class("nacre-primary")
+        btn_g.connect("clicked", lambda _b: subprocess.Popen(["/usr/local/bin/nacre-google"]))
+        row_g.pack_end(btn_g, False, False, 0)
+        c_ui.pack_start(row_g, False, False, 0)
+
+        row_win = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        row_win.pack_start(Gtk.Label(label="PC Windows 10 (HP Pavilion) — Transfert & Réseau", xalign=0), True, True, 0)
+        btn_win = Gtk.Button(label="Connecter HP Pavilion")
+        btn_win.get_style_context().add_class("nacre-secondary")
+        btn_win.connect("clicked", lambda _b: subprocess.Popen(["/usr/local/bin/nacre-winlink"]))
+        row_win.pack_end(btn_win, False, False, 0)
+        c_ui.pack_start(row_win, False, False, 0)
+
+        row_od = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.lbl_od = Gtk.Label(label="Microsoft OneDrive", xalign=0)
+        btn_od = Gtk.Button(label="Configurer OneDrive")
+        btn_od.get_style_context().add_class("nacre-primary")
+        btn_od.connect("clicked", lambda _b: subprocess.Popen(["/usr/local/bin/nacre-onedrive"]))
+        row_od.pack_start(self.lbl_od, True, True, 0)
+        row_od.pack_end(btn_od, False, False, 0)
+        c_ui.pack_start(row_od, False, False, 0)
+
+        row_th = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        row_th.pack_start(Gtk.Label(label="Mode sombre (économie rétroéclairage)", xalign=0), True, True, 0)
+        self.sw_dark = Gtk.Switch()
+        self.sw_dark.set_active(self.settings.get("theme") == "dark")
+        self.sw_dark.connect("state-set", self._on_theme_toggle)
+        row_th.pack_end(self.sw_dark, False, False, 0)
+        c_ui.pack_start(row_th, False, False, 0)
+
+        row_upd = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        row_upd.pack_start(Gtk.Label(label="Fiche Mises à jour (Système, Pilotes, BIOS)", xalign=0), True, True, 0)
+        btn_upd = Gtk.Button(label="Ouvrir la fiche")
+        btn_upd.get_style_context().add_class("nacre-primary")
+        btn_upd.connect("clicked", lambda _b: subprocess.Popen(["/usr/local/bin/nacre-updates"]))
+        row_upd.pack_end(btn_upd, False, False, 0)
+        c_ui.pack_start(row_upd, False, False, 0)
+
+        row_oobe = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        row_oobe.pack_start(Gtk.Label(label="Relancer l'assistant de configuration initiale", xalign=0), True, True, 0)
+        btn_oobe = Gtk.Button(label="Ouvrir l'assistant")
+        btn_oobe.get_style_context().add_class("nacre-secondary")
+        btn_oobe.connect("clicked", lambda _b: subprocess.Popen(["/usr/local/bin/nacre-oobe", "--force"]))
+        row_oobe.pack_end(btn_oobe, False, False, 0)
+        c_ui.pack_start(row_oobe, False, False, 0)
+
+        root.pack_start(c_ui, False, False, 0)
+
+        self._sync_live_switches()
+        self._initializing = False
+        self._update_telemetry()
+        GLib.timeout_add_seconds(3, self._update_telemetry)
+        self.connect("destroy", Gtk.main_quit)
+
+    def _load_settings(self):
+        if os.path.exists(SETTINGS_PATH):
+            try:
+                with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        return {"theme": "light", "power_profile": "eco", "screen_timeout_min": 5, "public_wifi_shield": False}
+
+    def _save_settings(self):
+        os.makedirs(CONF_DIR, exist_ok=True)
+        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump(self.settings, f, indent=2, ensure_ascii=False)
+
+    def _load_css(self):
+        if os.path.exists(CSS_PATH):
+            provider = Gtk.CssProvider()
+            provider.load_from_path(CSS_PATH)
+            Gtk.StyleContext.add_provider_for_screen(
+                Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+        if self.settings.get("theme") == "dark":
+            self.get_style_context().add_class("dark-mode")
+
+    def _sync_live_switches(self):
+        _, out = run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-shield-ctl", "status"], timeout=6)
+        for line in out.splitlines():
+            if line.startswith("public_wifi="):
+                self.sw_pub.set_active(line.split("=", 1)[1].strip() == "on")
+
+    def _update_telemetry(self):
+        used, total = read_mem_info()
+        mhz = read_cpu_freq_mhz()
+        bat = read_battery()
+        self.lbl_ram.set_text(f"• Mémoire RAM : {used} Mo utilisés / {total} Mo ({(used * 100 // total) if total else 0} %)")
+        temp_c = read_cpu_temp_c()
+        temp_txt = f" · Température : {temp_c} °C" if temp_c else ""
+        self.lbl_cpu.set_text((f"• Fréquence CPU : {mhz} MHz{temp_txt}" if mhz else f"• Fréquence CPU : Intel P-State{temp_txt}"))
+        self.lbl_bat.set_text(f"• Batterie : {bat}")
+        rc_od, _ = run_cmd(["mountpoint", "-q", MOUNT_ONEDRIVE], timeout=3)
+        self.lbl_od.set_text("Microsoft OneDrive · Connecté (~/OneDrive)" if rc_od == 0 else "Microsoft OneDrive · Non connecté")
+        return True
+
+    def _on_profile_changed(self, combo):
+        if self._initializing:
+            return
+        prof = combo.get_active_id() or "eco"
+        self.settings["power_profile"] = prof
+        self._save_settings()
+        run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-powerctl", "set-profile", prof])
+
+    def _on_wifi_toggle(self, _sw, state):
+        if self._initializing:
+            return False
+        run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-powerctl", "wifi", "on" if state else "off"])
+        return False
+
+    def _on_pubwifi_toggle(self, _sw, state):
+        if self._initializing:
+            return False
+        self.settings["public_wifi_shield"] = state
+        self._save_settings()
+        run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-shield-ctl", "enable-public-wifi" if state else "disable-public-wifi"])
+        return False
+
+    def _on_brightness_changed(self, scale):
+        if self._initializing:
+            return
+        pct = int(scale.get_value())
+        run_cmd(["brightnessctl", "set", f"{pct}%"], timeout=4)
+
+    def _on_sleep_changed(self, combo):
+        if self._initializing:
+            return
+        mins = int(combo.get_active_id() or "5")
+        self.settings["screen_timeout_min"] = mins
+        self._save_settings()
+        secs = str(mins * 60)
+        run_cmd(["xset", "dpms", secs, secs, secs])
+
+    def _on_theme_toggle(self, _sw, state):
+        if self._initializing:
+            return False
+        mode = "dark" if state else "light"
+        self.settings["theme"] = mode
+        self._save_settings()
+        ctx = self.get_style_context()
+        if state:
+            ctx.add_class("dark-mode")
+        else:
+            ctx.remove_class("dark-mode")
+        run_cmd(["/usr/local/bin/nacre-theme-apply", mode])
+        return False
+
+
+if __name__ == "__main__":
+    app = NacreSettingsApp()
+    app.show_all()
+    Gtk.main()

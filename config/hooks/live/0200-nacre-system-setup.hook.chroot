@@ -1,0 +1,71 @@
+#!/bin/bash
+set -euo pipefail
+
+echo "[Nacre OS] Configuration système, sécurité et économie d'énergie..."
+
+# 1. Localisation Français UTF-8 + Clavier AZERTY par défaut
+sed -i 's/^# *fr_FR.UTF-8 UTF-8/fr_FR.UTF-8 UTF-8/' /etc/locale.gen
+locale-gen
+update-locale LANG=fr_FR.UTF-8 LC_ALL=fr_FR.UTF-8
+
+cat > /etc/default/keyboard << 'EOF'
+XKBMODEL="pc105"
+XKBLAYOUT="fr"
+XKBVARIANT=""
+XKBOPTIONS=""
+BACKSPACE="guess"
+EOF
+
+# 2. Droits exécutables sur les applications, contrôleurs et dispatcher réseau
+chmod 0755 /usr/local/bin/nacre-* /usr/local/sbin/nacre-* /etc/NetworkManager/dispatcher.d/99-nacre-public-wifi
+chown root:root /etc/NetworkManager/dispatcher.d/99-nacre-public-wifi
+chmod 0440 /etc/sudoers.d/nacre
+visudo -c -f /etc/sudoers.d/nacre
+
+# 3. Compatibilité FUSE3 pour rclone mount (symlink fusermount -> fusermount3 si absent)
+if [ -x /usr/bin/fusermount3 ] && [ ! -e /usr/bin/fusermount ]; then
+    ln -s /usr/bin/fusermount3 /usr/bin/fusermount
+fi
+
+# 4. Activation des services énergétiques, réseau (DoT) et sécurité
+systemctl enable NetworkManager.service || true
+systemctl enable systemd-resolved.service || true
+systemctl enable avahi-daemon.service || true
+systemctl enable tlp.service || true
+systemctl enable thermald.service || true
+systemctl enable apparmor.service || true
+systemctl enable ufw.service || true
+systemctl enable clamav-freshclam.service || true
+systemctl enable nacre-power-init.service || true
+systemctl disable clamav-daemon.service || true
+
+if [ -f /etc/ufw/ufw.conf ]; then
+    sed -i 's/^ENABLED=.*/ENABLED=yes/' /etc/ufw/ufw.conf
+fi
+ufw default deny incoming >/dev/null 2>&1 || true
+ufw default allow outgoing >/dev/null 2>&1 || true
+ufw --force enable >/dev/null 2>&1 || true
+
+# 5. Pré-téléchargement de la base antivirale ClamAV dans l'ISO (protection active hors ligne)
+mkdir -p /var/lib/clamav /var/log/nacre
+chown -R clamav:clamav /var/lib/clamav || true
+freshclam --stdout || echo "[Nacre OS] Avertissement: mise à jour freshclam reportée au premier accès réseau."
+
+# 6. Montage de /tmp en RAM (tmpfs) pour exploiter les 16 Go DDR3
+if [ -f /usr/share/systemd/tmp.mount ]; then
+    cp /usr/share/systemd/tmp.mount /etc/systemd/system/tmp.mount
+    systemctl enable tmp.mount || true
+fi
+
+# 7. ZRAM légère (10 % RAM en secours)
+if [ -f /etc/default/zramswap ]; then
+    sed -i 's/^#*ALGO=.*/ALGO=lz4/' /etc/default/zramswap
+    sed -i 's/^#*PERCENT=.*/PERCENT=10/' /etc/default/zramswap
+fi
+
+# 8. Cache d'icônes et base desktop
+gtk-update-icon-cache -f /usr/share/icons/hicolor || true
+update-desktop-database /usr/share/applications || true
+
+/usr/local/bin/nacre-selfcheck
+echo "[Nacre OS] Configuration système terminée."

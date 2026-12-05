@@ -1,0 +1,41 @@
+#!/bin/bash
+set -euo pipefail
+
+ACTION="${1:-status}"
+SHIELD_CONF="/etc/nacre-shield.conf"
+PORT="8765"
+
+is_public_wifi() {
+    [ -f "$SHIELD_CONF" ] && grep -q '^PUBLIC_WIFI=on' "$SHIELD_CONF"
+}
+
+case "$ACTION" in
+    open-drop)
+        if is_public_wifi; then
+            echo "SECURITE : Le transfert direct LAN est bloqué tant que la Protection Wi-Fi Public est active." >&2
+            exit 2
+        fi
+        # Ouvre le port 8765 UNIQUEMENT sur le réseau privé local (RFC1918), jamais sur Internet
+        ufw allow from 192.168.0.0/16 to any port "$PORT" proto tcp comment "NacreWinDrop" >/dev/null 2>&1 || true
+        ufw allow from 10.0.0.0/8 to any port "$PORT" proto tcp comment "NacreWinDrop" >/dev/null 2>&1 || true
+        ufw allow from 172.16.0.0/12 to any port "$PORT" proto tcp comment "NacreWinDrop" >/dev/null 2>&1 || true
+        echo "open"
+        ;;
+    close-drop)
+        ufw delete allow from 192.168.0.0/16 to any port "$PORT" proto tcp >/dev/null 2>&1 || true
+        ufw delete allow from 10.0.0.0/8 to any port "$PORT" proto tcp >/dev/null 2>&1 || true
+        ufw delete allow from 172.16.0.0/12 to any port "$PORT" proto tcp >/dev/null 2>&1 || true
+        echo "closed"
+        ;;
+    status)
+        if ufw status 2>/dev/null | grep -q "${PORT}/tcp"; then
+            echo "drop_port=open"
+        else
+            echo "drop_port=closed"
+        fi
+        ;;
+    *)
+        echo "Usage: nacre-winlink-ctl {open-drop|close-drop|status}" >&2
+        exit 1
+        ;;
+esac

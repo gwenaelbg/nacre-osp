@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Recherche Nacre (Spotlight)
+Comment=Lancer une app, trouver un document ou calculer (Alt+Espace)
+Exec=/usr/local/bin/nacre-spotlight
+Icon=nacre-spotlight
+Terminal=false
+Type=Application
+Categories=Utility;System;

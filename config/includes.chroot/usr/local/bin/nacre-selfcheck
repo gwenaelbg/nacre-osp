@@ -1,0 +1,61 @@
+#!/bin/bash
+set -euo pipefail
+
+# Vérification rapide de l'intégrité d'une installation Nacre OS (exécutée au build et après chaque mise à jour)
+ROOT_PREFIX="${NACRE_TARGET_ROOT:-}"
+ERR=0
+
+check_exec() {
+    local p="${ROOT_PREFIX}$1"
+    if [ ! -x "$p" ]; then
+        echo "[ERREUR] Exécutable manquant ou non exécutable : $p" >&2
+        ERR=1
+    fi
+}
+
+for f in \
+    /usr/local/bin/nacre-chrome \
+    /usr/local/bin/nacre-downloads-guard \
+    /usr/local/bin/nacre-google \
+    /usr/local/bin/nacre-google-automount \
+    /usr/local/bin/nacre-google-picker \
+    /usr/local/bin/nacre-notes \
+    /usr/local/bin/nacre-onedrive \
+    /usr/local/bin/nacre-onedrive-automount \
+    /usr/local/bin/nacre-oobe \
+    /usr/local/bin/nacre-security \
+    /usr/local/bin/nacre-session-init \
+    /usr/local/bin/nacre-settings \
+    /usr/local/bin/nacre-spotlight \
+    /usr/local/bin/nacre-theme-apply \
+    /usr/local/bin/nacre-updates \
+    /usr/local/bin/nacre-winlink \
+    /usr/local/bin/nacre-selfcheck \
+    /usr/local/sbin/nacre-oobe-apply \
+    /usr/local/sbin/nacre-powerctl \
+    /usr/local/sbin/nacre-shield-ctl \
+    /usr/local/sbin/nacre-updatectl \
+    /usr/local/sbin/nacre-usb-scan \
+    /usr/local/sbin/nacre-winlink-ctl; do
+    check_exec "$f"
+    p="${ROOT_PREFIX}${f}"
+    if [ -f "$p" ]; then
+        if head -n 1 "$p" | grep -q "bash"; then
+            bash -n "$p" || ERR=1
+        elif head -n 1 "$p" | grep -q "python3"; then
+            python3 -c "import ast,sys; ast.parse(open(sys.argv[1], encoding='utf-8').read())" "$p" || ERR=1
+        fi
+    fi
+done
+
+if [ -z "$ROOT_PREFIX" ] && command -v visudo >/dev/null 2>&1; then
+    visudo -c -f /etc/sudoers.d/nacre >/dev/null || ERR=1
+fi
+
+if [ "$ERR" -ne 0 ]; then
+    echo "[NACRE SELFCHECK] ECHEC" >&2
+    exit 1
+fi
+VER="inconnue"
+[ -f "${ROOT_PREFIX}/etc/nacre-version" ] && VER="$(tr -d '\r\n' < "${ROOT_PREFIX}/etc/nacre-version")"
+echo "[NACRE SELFCHECK] OK — Nacre OS v${VER} intègre (23 programmes validés)."

@@ -1,0 +1,65 @@
+#!/bin/bash
+set -euo pipefail
+
+# Empêche le lancement en double du démon par utilisateur
+LOCK_FILE="/tmp/nacre-downloads-guard-${USER}.lock"
+exec 9>"$LOCK_FILE"
+flock -n 9 || exit 0
+
+command -v xdg-user-dirs-update >/dev/null 2>&1 && xdg-user-dirs-update || true
+
+DL_DIR="$(xdg-user-dir DOWNLOAD 2>/dev/null || true)"
+# Sécurité : ne jamais surveiller $HOME entier si xdg-user-dir renvoie $HOME
+if [ -z "$DL_DIR" ] || [ "$DL_DIR" = "$HOME" ] || [ "$DL_DIR" = "${HOME}/" ]; then
+    DL_DIR="$HOME/Téléchargements"
+fi
+
+QUAR_DIR="$HOME/.nacre_quarantine"
+LOG_DIR="$HOME/.local/share/nacre"
+LOG_FILE="$LOG_DIR/shield-user.log"
+CONF_FILE="$HOME/.config/nacre/settings.json"
+
+mkdir -p "$DL_DIR" "$QUAR_DIR" "$LOG_DIR"
+chmod 700 "$QUAR_DIR"
+
+scan_file() {
+    local filepath="$1"
+    [ -f "$filepath" ] || return 0
+    case "$filepath" in
+        *.crdownload|*.part|*.tmp) return 0 ;;
+    esac
+
+    if [ -f "$CONF_FILE" ] && grep -Eq '"realtime_shield"[[:space:]]*:[[:space:]]*false' "$CONF_FILE"; then
+        return 0
+    fi
+
+    local ts
+    ts="$(date '+%Y-%m-%d %H:%M:%S')"
+    local res=""
+    if systemctl is-active --quiet clamav-daemon 2>/dev/null; then
+        res="$(clamdscan --fdpass --no-summary --infected "$filepath" 2>&1 || true)"
+    else
+        res="$(clamscan --no-summary --infected --max-filesize=50M "$filepath" 2>&1 || true)"
+    fi
+
+    if echo "$res" | grep -q "FOUND"; then
+        local base stamp dest
+        base="$(basename "$filepath")"
+        stamp="$(date '+%Y%m%d-%H%M%S')"
+        dest="$QUAR_DIR/${base}.${stamp}.quarantine"
+        mv -f "$filepath" "$dest" 2>/dev/null || true
+        chmod 000 "$dest" 2>/dev/null || true
+        echo "[$ts] [QUARANTAINE] $filepath :: $res" >> "$LOG_FILE"
+        notify-send -u critical -i nacre-security \
+            "Nacre Shield — Menace neutralisée" \
+            "Le fichier téléchargé « $base » a été mis en quarantaine." 2>/dev/null || true
+    else
+        echo "[$ts] [SAIN] $filepath vérifié" >> "$LOG_FILE"
+    fi
+}
+
+command -v inotifywait >/dev/null 2>&1 || exit 0
+
+inotifywait -m -q -e close_write -e moved_to --format '%w%f' "$DL_DIR" | while IFS= read -r newfile; do
+    scan_file "$newfile"
+done

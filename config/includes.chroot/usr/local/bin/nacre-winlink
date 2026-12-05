@@ -1,0 +1,533 @@
+#!/usr/bin/env python3
+"""
+Nacre WinLink — Connexion directe au PC Windows 10 (HP Pavilion)
+3 modes réunis sur une interface simple (0 % CPU au repos) :
+  1. Transfert Direct LAN (Nacre Drop) : zéro logiciel à installer sur Windows 10,
+     accès par navigateur (Edge/Chrome) protégé par code PIN 6 chiffres sur le réseau local.
+  2. Dossiers partagés Windows (SMB) : découverte LAN + montage natif dans Fichiers (Thunar).
+  3. Bureau à distance Windows (RDP) : contrôle de l'écran du PC HP Pavilion via xfreerdp.
+"""
+import atexit
+import hmac
+import html
+import http.server
+import json
+import os
+import secrets
+import socket
+import socketserver
+import subprocess
+import threading
+import urllib.parse
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+CONF_DIR = os.path.expanduser("~/.config/nacre")
+SETTINGS_PATH = os.path.join(CONF_DIR, "settings.json")
+WIN_CONF_PATH = os.path.join(CONF_DIR, "winlink.json")
+CSS_PATH = os.path.join(CONF_DIR, "theme.css")
+TRANSFER_DIR = os.path.expanduser("~/Transferts-Windows")
+DROP_PORT = 8765
+
+
+def run_cmd(cmd, timeout=15):
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return res.returncode, res.stdout.strip(), res.stderr.strip()
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+def get_local_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("192.168.1.1", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        rc, out, _ = run_cmd(["hostname", "-I"], timeout=5)
+        if rc == 0 and out:
+            return out.split()[0]
+        return "127.0.0.1"
+
+
+def safe_filename(name):
+    norm = (name or "fichier").replace("\\", "/")
+    base = os.path.basename(norm).strip()
+    base = base.replace("/", "_").replace("\x00", "")
+    if not base or base in (".", ".."):
+        return "fichier_recu"
+    return base
+
+
+def parse_multipart_file(body_bytes, content_type):
+    """Parseur multipart/form-data pur Python (compatible Python 3.11+, sans module cgi)."""
+    boundary = None
+    for part in content_type.split(";"):
+        part = part.strip()
+        if part.lower().startswith("boundary="):
+            boundary = part.split("=", 1)[1].strip().strip('"').encode("latin-1")
+            break
+    if not boundary:
+        return None, None, None
+
+    pin_val = ""
+    filename = None
+    file_data = None
+    delim = b"--" + boundary
+    for chunk in body_bytes.split(delim):
+        if not chunk or chunk in (b"--\r\n", b"--", b"\r\n"):
+            continue
+        sep = chunk.find(b"\r\n\r\n")
+        if sep == -1:
+            continue
+        hdr_raw = chunk[:sep].decode("utf-8", errors="replace")
+        payload = chunk[sep + 4:]
+        if payload.endswith(b"\r\n"):
+            payload = payload[:-2]
+        if 'name="pin"' in hdr_raw:
+            pin_val = payload.decode("utf-8", errors="replace").strip()
+        elif 'name="file"' in hdr_raw:
+            fn = "fichier_recu"
+            if 'filename="' in hdr_raw:
+                fn = hdr_raw.split('filename="', 1)[1].split('"', 1)[0]
+            filename = safe_filename(fn)
+            file_data = payload
+    return pin_val, filename, file_data
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def make_drop_handler(pin_code, share_dir, log_cb):
+    real_root = os.path.realpath(share_dir)
+
+    class DropHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, _fmt, *_args):
+            return
+
+        def _send_html(self, status, body_html):
+            raw = body_html.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _valid_pin(self, provided):
+            return hmac.compare_digest(str(provided or "").strip(), str(pin_code))
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            pin_q = qs.get("pin", [""])[0]
+
+            if parsed.path == "/dl":
+                if not self._valid_pin(pin_q):
+                    self._send_html(403, "<h3>Code PIN invalide</h3>")
+                    return
+                fname = safe_filename(qs.get("f", [""])[0])
+                target = os.path.realpath(os.path.join(real_root, fname))
+                if not target.startswith(real_root + os.sep) or not os.path.isfile(target):
+                    self._send_html(404, "<h3>Fichier introuvable</h3>")
+                    return
+                size = os.path.getsize(target)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Content-Length", str(size))
+                self.end_headers()
+                with open(target, "rb") as f:
+                    while True:
+                        buf = f.read(65536)
+                        if not buf:
+                            break
+                        self.wfile.write(buf)
+                log_cb(f"Téléchargé par Windows : {fname}")
+                return
+
+            if not self._valid_pin(pin_q):
+                page = """<!doctype html><html lang="fr"><head><meta charset="utf-8">
+<title>Nacre Drop — Liaison PC Windows</title>
+<style>body{font-family:Segoe UI,sans-serif;background:#F5F5F7;color:#1D1D1F;display:flex;justify-content:center;padding:48px}
+.card{background:#fff;border:1px solid #D2D2D7;border-radius:14px;padding:28px;max-width:420px;width:100%}
+input,button{width:100%;padding:10px;margin-top:10px;border-radius:8px;box-sizing:border-box;font-size:15px}
+input{border:1px solid #D2D2D7}button{background:#0071E3;color:#fff;border:none;font-weight:600;cursor:pointer}</style>
+</head><body><div class="card"><h2>Nacre OS ↔ PC Windows</h2>
+<p>Entrez le code PIN affiché sur Nacre OS :</p>
+<form method="GET" action="/"><input name="pin" placeholder="Code PIN 6 chiffres" required autofocus>
+<button type="submit">Accéder au partage</button></form></div></body></html>"""
+                self._send_html(200, page)
+                return
+
+            items = []
+            try:
+                for fn in sorted(os.listdir(real_root)):
+                    full = os.path.join(real_root, fn)
+                    if os.path.isfile(full):
+                        kb = max(1, os.path.getsize(full) // 1024)
+                        q_fn = urllib.parse.quote(fn)
+                        q_pin = urllib.parse.quote(pin_code)
+                        items.append(
+                            f'<li><a href="/dl?pin={q_pin}&f={q_fn}">{html.escape(fn)}</a> ({kb} Ko)</li>'
+                        )
+            except Exception:
+                pass
+            files_html = "<ul>" + "".join(items) + "</ul>" if items else "<p>Aucun fichier dans ~/Transferts-Windows.</p>"
+            page = f"""<!doctype html><html lang="fr"><head><meta charset="utf-8">
+<title>Nacre Drop — Transfert HP Pavilion</title>
+<style>body{{font-family:Segoe UI,sans-serif;background:#F5F5F7;color:#1D1D1F;max-width:720px;margin:32px auto;padding:0 16px}}
+.card{{background:#fff;border:1px solid #D2D2D7;border-radius:14px;padding:22px;margin-bottom:16px}}
+button{{background:#0071E3;color:#fff;border:none;border-radius:8px;padding:10px 18px;font-weight:600;cursor:pointer}}
+a{{color:#0071E3;text-decoration:none}}</style></head><body>
+<div class="card"><h2>Envoyer un fichier depuis Windows 10 vers Nacre OS</h2>
+<form method="POST" action="/upload" enctype="multipart/form-data">
+<input type="hidden" name="pin" value="{html.escape(pin_code)}">
+<input type="file" name="file" required><br><br>
+<button type="submit">Envoyer vers Nacre OS</button></form></div>
+<div class="card"><h2>Fichiers disponibles sur Nacre OS</h2>{files_html}</div></body></html>"""
+            self._send_html(200, page)
+
+        def do_POST(self):
+            if self.path != "/upload":
+                self._send_html(404, "<h3>Route inconnue</h3>")
+                return
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length <= 0 or length > 500 * 1024 * 1024:
+                self._send_html(413, "<h3>Fichier trop volumineux (max 500 Mo par envoi)</h3>")
+                return
+            body = self.rfile.read(length)
+            ctype = self.headers.get("Content-Type", "")
+            pin_val, fname, data = parse_multipart_file(body, ctype)
+            if not self._valid_pin(pin_val):
+                self._send_html(403, "<h3>Code PIN invalide</h3>")
+                return
+            if not fname or data is None:
+                self._send_html(400, "<h3>Aucun fichier reçu</h3>")
+                return
+            dest = os.path.realpath(os.path.join(real_root, fname))
+            if not dest.startswith(real_root + os.sep):
+                self._send_html(400, "<h3>Nom de fichier invalide</h3>")
+                return
+            with open(dest, "wb") as f:
+                f.write(data)
+            log_cb(f"Reçu depuis Windows 10 : {fname} ({len(data) // 1024} Ko)")
+            q_pin = urllib.parse.quote(pin_code)
+            self.send_response(303)
+            self.send_header("Location", f"/?pin={q_pin}")
+            self.end_headers()
+
+    return DropHandler
+
+
+class NacreWinLinkApp(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Liaison PC Windows 10 (HP Pavilion) — Nacre OS")
+        self.set_default_size(820, 580)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        os.makedirs(TRANSFER_DIR, exist_ok=True)
+
+        self.server = None
+        self.pin_code = f"{secrets.randbelow(900000) + 100000}"
+        self.cfg = self._load_cfg()
+        self._load_css()
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.get_style_context().add_class("nacre-bg")
+        root.set_margin_top(18)
+        root.set_margin_bottom(18)
+        root.set_margin_start(22)
+        root.set_margin_end(22)
+        self.add(root)
+
+        title = Gtk.Label(label="Connexion PC Windows 10 (HP Pavilion)", xalign=0)
+        title.get_style_context().add_class("nacre-title")
+        root.pack_start(title, False, False, 0)
+
+        sub = Gtk.Label(
+            label="Transférez des fichiers, ouvrez vos dossiers partagés Windows ou contrôlez l'écran de votre HP Pavilion sur le réseau local.",
+            xalign=0,
+        )
+        sub.get_style_context().add_class("nacre-subtitle")
+        sub.set_line_wrap(True)
+        root.pack_start(sub, False, False, 0)
+
+        nb = Gtk.Notebook()
+        nb.append_page(self._build_tab_drop(), Gtk.Label(label="Transfert Direct (Sans logiciel)"))
+        nb.append_page(self._build_tab_smb(), Gtk.Label(label="Dossiers Partagés (SMB)"))
+        nb.append_page(self._build_tab_rdp(), Gtk.Label(label="Bureau à Distance (RDP)"))
+        root.pack_start(nb, True, True, 0)
+
+        atexit.register(self._stop_drop_quiet)
+        self.connect("destroy", self._on_close)
+
+    def _load_cfg(self):
+        default = {"host": "HP-PAVILION", "share": "Users", "user": ""}
+        if os.path.exists(WIN_CONF_PATH):
+            try:
+                with open(WIN_CONF_PATH, "r", encoding="utf-8") as f:
+                    default.update(json.load(f))
+            except Exception:
+                pass
+        return default
+
+    def _save_cfg(self):
+        os.makedirs(CONF_DIR, exist_ok=True)
+        with open(WIN_CONF_PATH, "w", encoding="utf-8") as f:
+            json.dump(self.cfg, f, indent=2, ensure_ascii=False)
+
+    def _load_css(self):
+        if os.path.exists(CSS_PATH):
+            p = Gtk.CssProvider()
+            p.load_from_path(CSS_PATH)
+            Gtk.StyleContext.add_provider_for_screen(
+                Gdk.Screen.get_default(), p, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+        if os.path.exists(SETTINGS_PATH):
+            try:
+                with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                    if json.load(f).get("theme") == "dark":
+                        self.get_style_context().add_class("dark-mode")
+            except Exception:
+                pass
+
+    # ---- Onglet 1 : Nacre Drop LAN ----
+    def _build_tab_drop(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(14)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card.get_style_context().add_class("nacre-card")
+
+        lbl = Gtk.Label(
+            label="Méthode la plus simple : rien à installer sur votre HP Pavilion Windows 10.\n"
+                  "Activez le partage ci-dessous puis ouvrez l'adresse indiquée dans Chrome ou Edge sur votre HP Pavilion.",
+            xalign=0,
+        )
+        lbl.set_line_wrap(True)
+        card.pack_start(lbl, False, False, 0)
+
+        self.lbl_drop_info = Gtk.Label(label="Partage direct arrêté (port fermé, 0 % CPU).", xalign=0)
+        self.lbl_drop_info.get_style_context().add_class("nacre-section")
+        card.pack_start(self.lbl_drop_info, False, False, 0)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.btn_drop_toggle = Gtk.Button(label="Activer le transfert direct")
+        self.btn_drop_toggle.get_style_context().add_class("nacre-primary")
+        self.btn_drop_toggle.connect("clicked", self._on_toggle_drop)
+
+        btn_dir = Gtk.Button(label="Ouvrir ~/Transferts-Windows")
+        btn_dir.get_style_context().add_class("nacre-secondary")
+        btn_dir.connect("clicked", lambda _b: subprocess.Popen(["thunar", TRANSFER_DIR]))
+
+        row.pack_start(self.btn_drop_toggle, False, False, 0)
+        row.pack_end(btn_dir, False, False, 0)
+        card.pack_start(row, False, False, 0)
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_min_content_height(170)
+        self.drop_tv = Gtk.TextView()
+        self.drop_tv.set_editable(False)
+        self.drop_tv.set_monospace(True)
+        self.drop_buf = self.drop_tv.get_buffer()
+        sc.add(self.drop_tv)
+        card.pack_start(sc, True, True, 0)
+
+        box.pack_start(card, True, True, 0)
+        return box
+
+    def _log_drop(self, msg):
+        end = self.drop_buf.get_end_iter()
+        self.drop_buf.insert(end, msg + "\n")
+
+    def _on_toggle_drop(self, _btn):
+        if self.server is not None:
+            self._stop_drop()
+            return
+        rc, _, err = run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-winlink-ctl", "open-drop"], timeout=10)
+        if rc != 0:
+            self.lbl_drop_info.set_text(err or "Impossible d'ouvrir le port local (désactivez la Protection Wi-Fi Public sur votre réseau domestique).")
+            return
+        self.pin_code = f"{secrets.randbelow(900000) + 100000}"
+        handler = make_drop_handler(self.pin_code, TRANSFER_DIR, lambda m: GLib.idle_add(self._log_drop, m))
+        try:
+            self.server = ThreadingHTTPServer(("0.0.0.0", DROP_PORT), handler)
+        except Exception as exc:
+            run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-winlink-ctl", "close-drop"], timeout=8)
+            self.lbl_drop_info.set_text(f"Erreur démarrage serveur : {exc}")
+            return
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        ip = get_local_ip()
+        self.lbl_drop_info.set_text(f"● Actif — Sur Windows 10 ouvrez : http://{ip}:{DROP_PORT}   |   Code PIN : {self.pin_code}")
+        self.btn_drop_toggle.set_label("Arrêter le transfert direct")
+        self._log_drop(f"Serveur prêt sur http://{ip}:{DROP_PORT} (PIN {self.pin_code})")
+
+    def _stop_drop_quiet(self):
+        if self.server is not None:
+            try:
+                self.server.shutdown()
+                self.server.server_close()
+            except Exception:
+                pass
+            self.server = None
+            run_cmd(["sudo", "-n", "/usr/local/sbin/nacre-winlink-ctl", "close-drop"], timeout=8)
+
+    def _stop_drop(self):
+        self._stop_drop_quiet()
+        self.lbl_drop_info.set_text("Partage direct arrêté (port fermé, 0 % CPU).")
+        self.btn_drop_toggle.set_label("Activer le transfert direct")
+        self._log_drop("Partage direct arrêté et port LAN refermé.")
+
+    # ---- Onglet 2 : Dossiers partagés SMB ----
+    def _build_tab_smb(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(14)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card.get_style_context().add_class("nacre-card")
+
+        grid = Gtk.Grid(column_spacing=14, row_spacing=10)
+        grid.attach(Gtk.Label(label="Nom ou IP du PC Windows 10", xalign=0), 0, 0, 1, 1)
+        self.ent_host = Gtk.Entry()
+        self.ent_host.set_text(self.cfg.get("host", "HP-PAVILION"))
+        grid.attach(self.ent_host, 1, 0, 1, 1)
+
+        grid.attach(Gtk.Label(label="Nom du dossier partagé", xalign=0), 0, 1, 1, 1)
+        self.ent_share = Gtk.Entry()
+        self.ent_share.set_text(self.cfg.get("share", "Users"))
+        grid.attach(self.ent_share, 1, 1, 1, 1)
+
+        grid.attach(Gtk.Label(label="Utilisateur Windows (optionnel)", xalign=0), 0, 2, 1, 1)
+        self.ent_user = Gtk.Entry()
+        self.ent_user.set_text(self.cfg.get("user", ""))
+        grid.attach(self.ent_user, 1, 2, 1, 1)
+        card.pack_start(grid, False, False, 0)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        btn_scan = Gtk.Button(label="Détecter les PC sur le réseau")
+        btn_scan.get_style_context().add_class("nacre-secondary")
+        btn_scan.connect("clicked", self._on_discover_lan)
+
+        btn_open = Gtk.Button(label="Ouvrir le partage dans Fichiers (Thunar)")
+        btn_open.get_style_context().add_class("nacre-primary")
+        btn_open.connect("clicked", self._on_open_smb)
+
+        row.pack_start(btn_scan, False, False, 0)
+        row.pack_end(btn_open, False, False, 0)
+        card.pack_start(row, False, False, 0)
+
+        self.lbl_smb_status = Gtk.Label(
+            label="Astuce Windows 10 : clic droit sur un dossier du HP Pavilion → Propriétés → Partage → Partager.",
+            xalign=0,
+        )
+        self.lbl_smb_status.get_style_context().add_class("nacre-subtitle")
+        self.lbl_smb_status.set_line_wrap(True)
+        card.pack_start(self.lbl_smb_status, False, False, 0)
+        box.pack_start(card, False, False, 0)
+        return box
+
+    def _on_discover_lan(self, _btn):
+        self.lbl_smb_status.set_text("Recherche des appareils sur votre réseau local...")
+
+        def worker():
+            rc, out, _ = run_cmd(["ip", "-4", "neigh", "show"], timeout=6)
+            ips = []
+            if rc == 0:
+                for line in out.splitlines():
+                    parts = line.split()
+                    if parts and ("REACHABLE" in line or "STALE" in line or "DELAY" in line):
+                        ips.append(parts[0])
+            msg = "Appareils détectés sur le réseau : " + (", ".join(ips[:10]) if ips else "aucun appareil actif trouvé.")
+            GLib.idle_add(self.lbl_smb_status.set_text, msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_open_smb(self, _btn):
+        host = self.ent_host.get_text().strip()
+        share = self.ent_share.get_text().strip().lstrip("/")
+        user = self.ent_user.get_text().strip()
+        if not host:
+            self.lbl_smb_status.set_text("Indiquez le nom ou l'IP de votre PC Windows 10.")
+            return
+        self.cfg.update({"host": host, "share": share, "user": user})
+        self._save_cfg()
+        auth = f"{urllib.parse.quote(user)}@" if user else ""
+        uri = f"smb://{auth}{host}/{share}" if share else f"smb://{auth}{host}/"
+        subprocess.Popen(["thunar", uri])
+        self.lbl_smb_status.set_text(f"Ouverture de {uri} dans Fichiers (Thunar)...")
+
+    # ---- Onglet 3 : Bureau à distance RDP ----
+    def _build_tab_rdp(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(14)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card.get_style_context().add_class("nacre-card")
+
+        lbl = Gtk.Label(
+            label="Contrôlez directement l'écran de votre HP Pavilion Windows 10 (avec presse-papiers et dossier ~/Transferts-Windows partagés).",
+            xalign=0,
+        )
+        lbl.set_line_wrap(True)
+        card.pack_start(lbl, False, False, 0)
+
+        grid = Gtk.Grid(column_spacing=14, row_spacing=10)
+        grid.attach(Gtk.Label(label="IP ou nom du HP Pavilion", xalign=0), 0, 0, 1, 1)
+        self.rdp_host = Gtk.Entry()
+        self.rdp_host.set_text(self.cfg.get("host", "HP-PAVILION"))
+        grid.attach(self.rdp_host, 1, 0, 1, 1)
+
+        grid.attach(Gtk.Label(label="Compte Windows", xalign=0), 0, 1, 1, 1)
+        self.rdp_user = Gtk.Entry()
+        self.rdp_user.set_text(self.cfg.get("user", ""))
+        grid.attach(self.rdp_user, 1, 1, 1, 1)
+        card.pack_start(grid, False, False, 0)
+
+        btn_rdp = Gtk.Button(label="Ouvrir le Bureau à distance Windows")
+        btn_rdp.get_style_context().add_class("nacre-primary")
+        btn_rdp.connect("clicked", self._on_launch_rdp)
+        card.pack_start(btn_rdp, False, False, 4)
+
+        self.lbl_rdp_status = Gtk.Label(
+            label="Nécessite Windows 10 Pro (Paramètres → Système → Bureau à distance activé).",
+            xalign=0,
+        )
+        self.lbl_rdp_status.get_style_context().add_class("nacre-subtitle")
+        card.pack_start(self.lbl_rdp_status, False, False, 0)
+
+        box.pack_start(card, False, False, 0)
+        return box
+
+    def _on_launch_rdp(self, _btn):
+        host = self.rdp_host.get_text().strip()
+        user = self.rdp_user.get_text().strip()
+        if not host:
+            self.lbl_rdp_status.set_text("Indiquez l'adresse IP ou le nom du HP Pavilion.")
+            return
+        cmd = [
+            "xfreerdp",
+            f"/v:{host}",
+            "/dynamic-resolution",
+            "+clipboard",
+            f"/drive:Nacre,{TRANSFER_DIR}",
+            "/cert-tofu",
+        ]
+        if user:
+            cmd.append(f"/u:{user}")
+        subprocess.Popen(cmd)
+        self.lbl_rdp_status.set_text(f"Lancement de la session Bureau à distance vers {host}...")
+
+    def _on_close(self, _w):
+        self._stop_drop_quiet()
+        Gtk.main_quit()
+
+
+if __name__ == "__main__":
+    app = NacreWinLinkApp()
+    app.show_all()
+    Gtk.main()

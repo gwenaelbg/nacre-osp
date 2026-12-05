@@ -1,0 +1,184 @@
+#!/bin/bash
+set -euo pipefail
+
+ACTION="${1:-status}"
+CONF_FILE="/etc/nacre-shield.conf"
+RESOLVED_DROPIN="/etc/systemd/resolved.conf.d/99-nacre-public-wifi.conf"
+NM_MAC_DROPIN="/etc/NetworkManager/conf.d/99-nacre-public-mac.conf"
+LOG_FILE="/var/log/nacre/shield.log"
+
+mkdir -p /var/log/nacre /etc/systemd/resolved.conf.d /etc/NetworkManager/conf.d
+
+set_conf_kv() {
+    local key="$1"
+    local val="$2"
+    touch "$CONF_FILE"
+    if grep -q "^${key}=" "$CONF_FILE"; then
+        sed -i "s/^${key}=.*/${key}=${val}/" "$CONF_FILE"
+    else
+        echo "${key}=${val}" >> "$CONF_FILE"
+    fi
+}
+
+get_conf_kv() {
+    local key="$1"
+    local def="$2"
+    if [ -f "$CONF_FILE" ] && grep -q "^${key}=" "$CONF_FILE"; then
+        grep "^${key}=" "$CONF_FILE" | tail -n 1 | cut -d= -f2
+    else
+        echo "$def"
+    fi
+}
+
+apply_public_wifi_on() {
+    local mode="${1:-strict}"
+    local dot_val="yes"
+    [ "$mode" = "captive_temp" ] && dot_val="opportunistic"
+
+    # Domains=~. force le routage de TOUTES les requêtes DNS vers Quad9/Cloudflare DoT
+    # au lieu du serveur DNS DHCP potentiellement compromis du Wi-Fi public.
+    cat > "$RESOLVED_DROPIN" << EOF
+[Resolve]
+DNS=9.9.9.9#dns.quad9.net 1.1.1.1#cloudflare-dns.com
+FallbackDNS=149.112.112.112#dns.quad9.net
+Domains=~.
+DNSOverTLS=${dot_val}
+MulticastDNS=no
+LLMNR=no
+EOF
+    systemctl restart systemd-resolved >/dev/null 2>&1 || true
+    if [ -r /run/systemd/resolve/stub-resolv.conf ]; then
+        ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf 2>/dev/null || true
+    fi
+
+    # Force également la politique DoT sur les interfaces Wi-Fi actives via resolvectl
+    if command -v resolvectl >/dev/null 2>&1; then
+        for dev in $(nmcli -t -f DEVICE,TYPE device status 2>/dev/null | awk -F: '$2=="wifi"{print $1}'); do
+            resolvectl dns "$dev" 9.9.9.9#dns.quad9.net 1.1.1.1#cloudflare-dns.com >/dev/null 2>&1 || true
+            resolvectl domain "$dev" "~." >/dev/null 2>&1 || true
+            resolvectl dnsovertls "$dev" "$dot_val" >/dev/null 2>&1 || true
+        done
+    fi
+
+    cat > "$NM_MAC_DROPIN" << 'EOF'
+[connection]
+wifi.cloned-mac-address=random
+EOF
+    nmcli general reload conf >/dev/null 2>&1 || true
+
+    sysctl -w net.ipv4.icmp_echo_ignore_all=1 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.conf.all.accept_redirects=0 >/dev/null 2>&1 || true
+    sysctl -w net.ipv6.conf.all.accept_redirects=0 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.conf.all.rp_filter=1 >/dev/null 2>&1 || true
+
+    ufw default deny incoming >/dev/null 2>&1 || true
+    ufw default allow outgoing >/dev/null 2>&1 || true
+    ufw deny in proto udp to any port 5353 >/dev/null 2>&1 || true
+    ufw deny in proto udp to any port 137:138 >/dev/null 2>&1 || true
+    ufw deny in proto tcp to any port 139,445 >/dev/null 2>&1 || true
+    ufw deny in proto udp to any port 1900 >/dev/null 2>&1 || true
+    ufw --force enable >/dev/null 2>&1 || true
+
+    set_conf_kv "PUBLIC_WIFI" "on"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [WIFI PUBLIC] Protection activée ($mode)" >> "$LOG_FILE"
+}
+
+apply_public_wifi_off() {
+    systemctl stop nacre-public-wifi-relock.timer nacre-public-wifi-relock.service >/dev/null 2>&1 || true
+    rm -f "$RESOLVED_DROPIN" "$NM_MAC_DROPIN"
+    if command -v resolvectl >/dev/null 2>&1; then
+        for dev in $(nmcli -t -f DEVICE,TYPE device status 2>/dev/null | awk -F: '$2=="wifi"{print $1}'); do
+            resolvectl revert "$dev" >/dev/null 2>&1 || true
+        done
+    fi
+    systemctl restart systemd-resolved >/dev/null 2>&1 || true
+    nmcli general reload conf >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.icmp_echo_ignore_all=0 >/dev/null 2>&1 || true
+    set_conf_kv "PUBLIC_WIFI" "off"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [WIFI PUBLIC] Protection désactivée (mode réseau privé)" >> "$LOG_FILE"
+}
+
+case "$ACTION" in
+    enable-firewall)
+        ufw default deny incoming >/dev/null 2>&1 || true
+        ufw default allow outgoing >/dev/null 2>&1 || true
+        ufw --force enable >/dev/null 2>&1
+        ;;
+    disable-firewall)
+        ufw --force disable >/dev/null 2>&1
+        ;;
+    update-db)
+        systemctl stop clamav-freshclam >/dev/null 2>&1 || true
+        freshclam --stdout
+        systemctl start clamav-freshclam >/dev/null 2>&1 || true
+        ;;
+    enable-daemon)
+        systemctl enable --now clamav-daemon >/dev/null 2>&1 || true
+        ;;
+    disable-daemon)
+        systemctl disable --now clamav-daemon >/dev/null 2>&1 || true
+        ;;
+    set-usb-guard)
+        set_conf_kv "USB_GUARD" "${2:-on}"
+        ;;
+    enable-public-wifi)
+        apply_public_wifi_on "strict"
+        ;;
+    disable-public-wifi)
+        apply_public_wifi_off
+        ;;
+    captive-portal-pause)
+        apply_public_wifi_on "captive_temp"
+        systemctl stop nacre-public-wifi-relock.timer nacre-public-wifi-relock.service >/dev/null 2>&1 || true
+        systemctl reset-failed nacre-public-wifi-relock.timer nacre-public-wifi-relock.service >/dev/null 2>&1 || true
+        systemd-run --on-active=120s --unit=nacre-public-wifi-relock \
+            /usr/local/sbin/nacre-shield-ctl enable-public-wifi >/dev/null 2>&1 || true
+        ;;
+    set-public-wifi-auto)
+        set_conf_kv "PUBLIC_WIFI_AUTO" "${2:-on}"
+        ;;
+    wg-import)
+        WG_FILE="${2:-}"
+        if [ -z "$WG_FILE" ] || [ ! -f "$WG_FILE" ]; then
+            echo "Fichier WireGuard introuvable." >&2
+            exit 1
+        fi
+        if ! grep -q '^\[Interface\]' "$WG_FILE" || ! grep -q '^\[Peer\]' "$WG_FILE"; then
+            echo "Fichier .conf WireGuard invalide (sections [Interface] et [Peer] requises)." >&2
+            exit 1
+        fi
+        TMP_DIR="$(mktemp -d /tmp/nacre-wg.XXXXXX)"
+        trap 'rm -rf "$TMP_DIR"' EXIT
+        chmod 700 "$TMP_DIR"
+        TMP_CONF="$TMP_DIR/nacre-vpn.conf"
+        cp -f "$WG_FILE" "$TMP_CONF"
+        chmod 600 "$TMP_CONF"
+        nmcli connection delete "nacre-vpn" >/dev/null 2>&1 || true
+        nmcli connection import type wireguard file "$TMP_CONF"
+        set_conf_kv "WG_PROFILE" "nacre-vpn"
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [VPN] Profil WireGuard importé (nacre-vpn)" >> "$LOG_FILE"
+        ;;
+    wg-up)
+        nmcli connection up "nacre-vpn"
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [VPN] Tunnel WireGuard activé" >> "$LOG_FILE"
+        ;;
+    wg-down)
+        nmcli connection down "nacre-vpn" >/dev/null 2>&1 || true
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [VPN] Tunnel WireGuard désactivé" >> "$LOG_FILE"
+        ;;
+    status)
+        UFW_ST="$(ufw status 2>/dev/null | head -n 1 || echo 'Status: inactive')"
+        CLAMD_ST="$(systemctl is-active clamav-daemon 2>/dev/null || echo 'inactive')"
+        echo "ufw=$UFW_ST"
+        echo "clamd=$CLAMD_ST"
+        echo "usb_guard=$(get_conf_kv USB_GUARD on)"
+        echo "public_wifi=$(get_conf_kv PUBLIC_WIFI off)"
+        echo "public_wifi_auto=$(get_conf_kv PUBLIC_WIFI_AUTO on)"
+        WG_ACTIVE="$(nmcli -t -f NAME,TYPE connection show --active 2>/dev/null | grep ':wireguard$' | head -n 1 | cut -d: -f1 || true)"
+        echo "wg_active=${WG_ACTIVE:-none}"
+        ;;
+    *)
+        echo "Usage: nacre-shield-ctl {enable-firewall|disable-firewall|update-db|enable-daemon|disable-daemon|set-usb-guard|enable-public-wifi|disable-public-wifi|captive-portal-pause|set-public-wifi-auto|wg-import|wg-up|wg-down|status}" >&2
+        exit 1
+        ;;
+esac

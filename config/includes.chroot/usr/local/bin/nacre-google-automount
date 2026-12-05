@@ -1,0 +1,54 @@
+#!/bin/bash
+set -euo pipefail
+
+# Monte uniquement les comptes Google dont l'utilisateur a activé le transfert Google Drive.
+# Cache VFS en RAM (/tmp) pour exploiter les 16 Go DDR3 sans user le disque.
+ACCOUNTS_JSON="$HOME/.config/nacre/google_accounts.json"
+RCLONE_CONF="$HOME/.config/rclone/rclone.conf"
+
+[ -f "$ACCOUNTS_JSON" ] || exit 0
+[ -f "$RCLONE_CONF" ] || exit 0
+
+if command -v nm-online >/dev/null 2>&1; then
+    nm-online -q -t 30 || exit 0
+fi
+
+python3 - "$ACCOUNTS_JSON" "$RCLONE_CONF" << 'PYEOF'
+import json, os, subprocess, sys
+
+acc_path, rclone_conf = sys.argv[1], sys.argv[2]
+try:
+    with open(acc_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(0)
+
+base_dir = os.path.expanduser("~/Google-Drive")
+user = os.getenv("USER", "nacre")
+
+for acc in data.get("accounts", []):
+    tr = acc.get("transfers", {})
+    if not tr.get("drive_mount", True):
+        continue
+    remote = acc.get("remote", "")
+    slug = acc.get("slug", "")
+    if not remote or not slug:
+        continue
+    mnt = os.path.join(base_dir, slug)
+    cache = f"/tmp/nacre-gdrive-cache-{user}-{slug}"
+    os.makedirs(mnt, exist_ok=True)
+    os.makedirs(cache, exist_ok=True)
+    rc = subprocess.run(["mountpoint", "-q", mnt], check=False).returncode
+    if rc == 0:
+        continue
+    subprocess.run([
+        "rclone", "mount", f"{remote}:", mnt,
+        "--vfs-cache-mode", "writes",
+        "--vfs-cache-max-age", "15m",
+        "--vfs-cache-max-size", "1G",
+        "--cache-dir", cache,
+        "--dir-cache-time", "5m",
+        "--poll-interval", "1m",
+        "--daemon",
+    ], check=False)
+PYEOF

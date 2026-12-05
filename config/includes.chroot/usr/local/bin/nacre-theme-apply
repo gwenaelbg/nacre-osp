@@ -1,0 +1,43 @@
+#!/bin/bash
+set -euo pipefail
+
+MODE="${1:-light}"
+CONF_DIR="$HOME/.config/nacre"
+mkdir -p "$CONF_DIR"
+
+if [ "$MODE" = "dark" ]; then
+    xfconf-query -c xsettings -p /Net/ThemeName -s "Arc-Dark" 2>/dev/null || true
+    xfconf-query -c xsettings -p /Net/IconThemeName -s "Papirus-Dark" 2>/dev/null || true
+    xfconf-query -c xfwm4 -p /general/theme -s "Arc-Dark" 2>/dev/null || true
+    WALL="/usr/share/backgrounds/nacre/nacre-dark.png"
+    PLANK_THEME="Nacre-Dark"
+else
+    xfconf-query -c xsettings -p /Net/ThemeName -s "Arc" 2>/dev/null || true
+    xfconf-query -c xsettings -p /Net/IconThemeName -s "Papirus-Light" 2>/dev/null || true
+    xfconf-query -c xfwm4 -p /general/theme -s "Arc" 2>/dev/null || true
+    WALL="/usr/share/backgrounds/nacre/nacre-light.png"
+    PLANK_THEME="Nacre"
+fi
+
+if command -v dconf >/dev/null 2>&1; then
+    dconf write /net/launchpad/plank/docks/dock1/theme "'${PLANK_THEME}'" 2>/dev/null || true
+fi
+
+for prop in $(xfconf-query -c xfce4-desktop -l 2>/dev/null | grep "last-image$" || true); do
+    xfconf-query -c xfce4-desktop -p "$prop" -s "$WALL" 2>/dev/null || true
+done
+
+python3 - "$CONF_DIR/settings.json" "$MODE" << 'PYEOF'
+import json, sys, os
+path, mode = sys.argv[1], sys.argv[2]
+data = {}
+if os.path.exists(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+data["theme"] = mode
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2, ensure_ascii=False)
+PYEOF

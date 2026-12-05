@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Réglages & Énergie
+Comment=Wi-Fi, Thème Clair/Sombre, Veille écran et Profil CPU 6570b
+Exec=/usr/local/bin/nacre-settings
+Icon=nacre-settings
+Terminal=false
+Type=Application
+Categories=Settings;System;
